@@ -20,8 +20,9 @@ export interface SequenceConfig {
   // Hardware Acquisition Settings
   minStacks?: number; // Minimum stacks before checking error threshold (default 2)
   maxStacks?: number; // Maximum stacks (default 4-8)
-  stackErrorThreshold?: number; // Stack repeatability RMS error threshold in % (default 2.0%)
+  stackErrorThreshold?: number; // Stack repeatability error threshold in % (default 2.0%)
   activeMultipliers?: number[]; // Multiples of "a" to include in sequence: [1, 2, 3]
+  mainsHz?: 50 | 60; // Rejection mains frequency: 50 Hz (DRATE 0x63, 20 ms) or 60 Hz (DRATE 0x72, 16.67 ms)
   x0OffsetM?: number; // Client-only Roll-Along starting station offset x0 (meters) applied on .z2d export
   remoteElectrodeB?: {
     distanceM: number;
@@ -31,19 +32,58 @@ export interface SequenceConfig {
   };
 }
 
+export type ElectrodeRef = number | null;
+
+export function isRemoteElectrode(el: ElectrodeRef | undefined): boolean {
+  return el === null || el === undefined || !Number.isFinite(el) || el <= 0;
+}
+
+export function getMainsDrateCode(mainsHz: 50 | 60 = 50): '0x63' | '0x72' {
+  return mainsHz === 60 ? '0x72' : '0x63';
+}
+
+export function snapToMainsGridMs(ms: number, mainsHz: 50 | 60 = 50): number {
+  const stepMs = mainsHz === 60 ? 1000 / 60 : 20;
+  const safe = Number.isFinite(ms) ? Math.max(stepMs, ms) : 2000;
+  const snapped = Math.round(safe / stepMs) * stepMs;
+  return mainsHz === 60 ? Number(Math.max(stepMs, snapped).toFixed(2)) : Math.max(20, Math.round(snapped));
+}
+
+export function computeDynamicContactThresholds(vbusV: number, iSetMa: number): {
+  effectiveVbusV: number;
+  iSetMa: number;
+  rMaxKohm: number;
+  okKohm: number;
+  acceptableKohm: number;
+} {
+  const effectiveVbusV = Number.isFinite(vbusV) && vbusV > 0 ? Math.min(420, vbusV) : 420;
+  const safeIMa = Math.max(1, Math.min(200, Number.isFinite(iSetMa) ? iSetMa : 200));
+  const rMaxKohm = Number((effectiveVbusV / safeIMa).toFixed(2));
+  const okKohm = Number((0.5 * rMaxKohm).toFixed(2));
+  const acceptableKohm = Number((0.8 * rMaxKohm).toFixed(2));
+  return {
+    effectiveVbusV,
+    iSetMa: safeIMa,
+    rMaxKohm,
+    okKohm,
+    acceptableKohm,
+  };
+}
+
 export interface QuadripolePoint {
   id: number;
-  p: [number, number, number, number]; // [A, B, M, N] 1-indexed electrode numbers (0 for infinity)
+  p: [ElectrodeRef, ElectrodeRef, ElectrodeRef, ElectrodeRef]; // [A, B, M, N] 1-indexed electrodes (null/Infinity = remote)
   x: number; // Midpoint distance in meters
   z: number; // Effective pseudo-depth in meters
   rho: number; // Apparent resistivity (Ohm-m)
   v: number; // Potential difference Vmn (mV)
   i: number; // Injected current Iab (mA)
-  k: number; // Geometric factor (m)
-  r: number; // Apparent resistance (Ohm)
+  k: number; // Signed geometric factor (m)
+  r: number; // Signed apparent resistance (Ohm)
   err: number; // Measurement error (%)
-  weight?: number; // Quality weight = 1 - min(err_pct / 10, 1); 0 on E_SAT_CURRENT
+  weight?: number; // Quality weight = 1 - min(err_pct / 10, 1); 0 on E_SAT_CURRENT, E_ADC_CLIP, K*R < 0
   cycles: number; // Stack cycles
+  utcMs?: number; // Gateway UTC epoch ms timestamp
   ip?: number; // Total chargeability (mV/V)
   ipDecay?: number[]; // Time windows [M1, M2, M3, M4, M5, M6] in mV/V
   sp?: number; // Self potential (mV)
@@ -55,8 +95,25 @@ export interface QuadripolePoint {
   remeasured?: boolean;
 }
 
-export function computeReadingWeight(errPct: number, saturated = false): number {
-  if (saturated) return 0;
+export interface WeightFailureFlags {
+  saturated?: boolean;
+  adcClipped?: boolean;
+  negativeKr?: boolean;
+  k?: number;
+  r?: number;
+  vMv?: number;
+}
+
+export function computeReadingWeight(errPct: number, saturatedOrFlags: boolean | WeightFailureFlags = false): number {
+  const flags: WeightFailureFlags =
+    typeof saturatedOrFlags === 'boolean' ? { saturated: saturatedOrFlags } : saturatedOrFlags;
+
+  const isAdcClip = Boolean(flags.adcClipped) || (typeof flags.vMv === 'number' && Math.abs(flags.vMv) > 4750);
+  const isNegativeKr =
+    Boolean(flags.negativeKr) ||
+    (typeof flags.k === 'number' && typeof flags.r === 'number' && flags.k * flags.r < 0);
+
+  if (flags.saturated || isAdcClip || isNegativeKr) return 0;
   const safeErr = Math.max(0, Number.isFinite(errPct) ? errPct : 0);
   return Number((1 - Math.min(safeErr / 10, 1)).toFixed(3));
 }
@@ -71,32 +128,48 @@ export const IP_TIME_WINDOWS = [
 ];
 
 /**
- * Geometric factor calculation for arbitrary quadripole (A, B, M, N)
- * K = 2 * PI / (1/rAM - 1/rBM - 1/rAN + 1/rBN)
- * If B is at infinity (0 or -1), terms with B drop to 0 (Pole-Dipole)
+ * Signed geometric factor calculation for arbitrary quadripole (A, B, M, N)
+ * K = 2 * PI / (1/rAM - 1/rAN - 1/rBM + 1/rBN)
+ * If an electrode is at infinity (null / Infinity / <= 0), its terms drop to 0 (Pole-Dipole)
  */
-export function calculateGeometricFactor(a: number, b: number, m: number, n: number, spacing: number): number {
-  const isBInfinity = b <= 0;
-  const isAInfinity = a <= 0;
+export function calculateGeometricFactor(
+  a: ElectrodeRef,
+  b: ElectrodeRef,
+  m: ElectrodeRef,
+  n: ElectrodeRef,
+  spacing: number
+): number {
+  const isAInf = isRemoteElectrode(a);
+  const isBInf = isRemoteElectrode(b);
+  const isMInf = isRemoteElectrode(m);
+  const isNInf = isRemoteElectrode(n);
 
   let factor = 0;
 
-  if (!isAInfinity) {
-    const rAM = Math.abs(a - m) * spacing;
-    const rAN = Math.abs(a - n) * spacing;
-    if (rAM > 0) factor += 1 / rAM;
-    if (rAN > 0) factor -= 1 / rAN;
+  if (!isAInf) {
+    if (!isMInf) {
+      const rAM = Math.abs((a as number) - (m as number)) * spacing;
+      if (rAM > 0) factor += 1 / rAM;
+    }
+    if (!isNInf) {
+      const rAN = Math.abs((a as number) - (n as number)) * spacing;
+      if (rAN > 0) factor -= 1 / rAN;
+    }
   }
 
-  if (!isBInfinity) {
-    const rBM = Math.abs(b - m) * spacing;
-    const rBN = Math.abs(b - n) * spacing;
-    if (rBM > 0) factor -= 1 / rBM;
-    if (rBN > 0) factor += 1 / rBN;
+  if (!isBInf) {
+    if (!isMInf) {
+      const rBM = Math.abs((b as number) - (m as number)) * spacing;
+      if (rBM > 0) factor -= 1 / rBM;
+    }
+    if (!isNInf) {
+      const rBN = Math.abs((b as number) - (n as number)) * spacing;
+      if (rBN > 0) factor += 1 / rBN;
+    }
   }
 
   if (Math.abs(factor) < 1e-7) return 1.0;
-  return (2 * Math.PI) / Math.abs(factor);
+  return (2 * Math.PI) / factor;
 }
 
 /**
@@ -202,7 +275,7 @@ export function generateSequence(config: SequenceConfig): QuadripolePoint[] {
     }
   } else if (arrayType === 'pole-dipole' || arrayType === 'pole_dipole' || arrayType === 'p-dd') {
     // Pole-Dipole: deeper penetration; n <= 10 enforced per Loke (tesis §2.1.3.3)
-    // Transmitter A is on-line, B is at remote infinity (electrode 0)
+    // Transmitter A is on-line, B is at remote infinity (null internal, * / *C2 in .z2d)
     const pdNMax = Math.min(nMax, 10);
     for (const aSpacing of allowedMultipliers) {
       for (let txA = 1; txA <= totalElectrodes - (aSpacing * 2); txA += aSpacing) {
@@ -217,11 +290,11 @@ export function generateSequence(config: SequenceConfig): QuadripolePoint[] {
           // Pole-dipole Edwards (1977) median depth of investigation
           const zeCoeff = getEdwardsDepthCoefficient('pole-dipole', n);
           const zDepth = zeCoeff * aSpacing * spacing;
-          const k = calculateGeometricFactor(txA, 0, rxM, rxN, spacing);
+          const k = calculateGeometricFactor(txA, null, rxM, rxN, spacing);
 
           points.push({
             id: id++,
-            p: [txA, 0, rxM, rxN],
+            p: [txA, null, rxM, rxN],
             x: Number(xMid.toFixed(2)),
             z: Number(zDepth.toFixed(2)),
             rho: 0,
@@ -384,14 +457,15 @@ export function simulateShot(
 
   // Contact resistance impact at electrodes A & B (converted from kOhm to Ohm)
   const [eA, eB] = point.p;
-  const crA = contactResistance[eA - 1] ?? 1.4; // kOhm
-  const crB = (eB > 0 ? contactResistance[eB - 1] : 0.8) ?? 1.4; // kOhm
+  const crA = !isRemoteElectrode(eA) ? (contactResistance[(eA as number) - 1] ?? 1.4) : 0.4; // kOhm
+  const crB = !isRemoteElectrode(eB) ? (contactResistance[(eB as number) - 1] ?? 1.4) : 0.4; // kOhm
   const totalRContactKohm = crA + crB;
   const totalRContactOhm = totalRContactKohm * 1000;
 
-  // Ground resistance component through subsurface
-  const theoreticalR = trueRho / (point.k || 1.0);
-  const totalLoopROhm = Math.max(10, totalRContactOhm + theoreticalR);
+  // Ground resistance component through subsurface (signed according to point.k)
+  const kSigned = point.k || 1.0;
+  const theoreticalR = trueRho / kSigned;
+  const totalLoopROhm = Math.max(10, totalRContactOhm + Math.abs(theoreticalR));
 
   // Hardware transmitter physics: <= 84 W (420 V x 0.2 A), 1 - 200 mA
   const txPowerW = Math.min(84, env.transmitterPowerW || 84);
@@ -409,7 +483,7 @@ export function simulateShot(
   const currentNoise = (Math.random() - 0.5) * Math.min(1.0, maxAvailableMa * 0.015);
   const simulatedI = Math.min(200, Math.max(1.0, Number((maxAvailableMa + currentNoise).toFixed(1))));
 
-  // Measured voltage difference at receiver dipoles M-N
+  // Measured signed voltage difference at receiver dipoles M-N
   const theoreticalV = theoreticalR * simulatedI;
 
   // Multi-cycle stacking noise attenuation: error is proportional to 1/sqrt(stacks)
@@ -417,12 +491,20 @@ export function simulateShot(
   const u1 = Math.max(1e-6, Math.random());
   const u2 = Math.random();
   const gauss = Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2);
-  const measuredV = Math.max(0.01, theoreticalV + gauss * noiseLevelMv);
+  const signDir = theoreticalV < 0 ? -1 : 1;
+  const rawV = theoreticalV + gauss * noiseLevelMv;
+  const measuredV = Math.abs(rawV) < 0.01 ? signDir * 0.01 : rawV;
 
   const measuredR = measuredV / simulatedI;
-  const appRho = Math.max(0.5, measuredR * point.k);
+  const appRho = kSigned * measuredR;
 
-  const err = Math.min(8.5, Math.max(0.08, (noiseLevelMv / (theoreticalV + 0.04)) * 100));
+  const err = Math.min(8.5, Math.max(0.08, (noiseLevelMv / (Math.abs(theoreticalV) + 0.04)) * 100));
+  const weight = computeReadingWeight(err, {
+    saturated: maxAvailableMa < maxUserCurrentMa * 0.95,
+    vMv: measuredV,
+    k: kSigned,
+    r: measuredR,
+  });
 
   let appIP: number | undefined;
   let ipDecay: number[] | undefined;
@@ -445,6 +527,7 @@ export function simulateShot(
     i: simulatedI,
     r: Number(measuredR.toFixed(5)),
     err: Number(err.toFixed(2)),
+    weight,
     cycles: stackCycles,
     ip: appIP,
     ipDecay,
@@ -659,6 +742,16 @@ export function getContourTickValues(minVal: number, maxVal: number, count = 8, 
 }
 
 /**
+ * Formats an electrode index for ZondRes2D / .z2d (remote infinity => * / *C2 per spec §3.1)
+ */
+export function formatZ2DElectrode(el: ElectrodeRef, role: 'A' | 'B' | 'M' | 'N' = 'B'): string {
+  if (isRemoteElectrode(el)) {
+    return role === 'B' ? '*C2' : '*';
+  }
+  return String(el);
+}
+
+/**
  * Standard Export Formats: ZondRes2D / EarthImager 2D (.z2d)
  * Includes real surface topography block and client-side Roll-Along x0 offset.
  */
@@ -669,9 +762,12 @@ export function formatZ2D(points: QuadripolePoint[], spacing: number, config?: S
   lines.push(`// Spacing: ${spacing}m, Origin offset x0: ${x0.toFixed(2)}m, Total points: ${points.length}`);
   lines.push('// Format: ID A B M N V I R AppRho Error% IP Weight');
   points.forEach((pt) => {
-    const w = typeof pt.weight === 'number' ? pt.weight : computeReadingWeight(pt.err);
+    const w =
+      typeof pt.weight === 'number'
+        ? pt.weight
+        : computeReadingWeight(pt.err, { vMv: pt.v, k: pt.k, r: pt.r });
     lines.push(
-      `${pt.id}\t${pt.p[0]}\t${pt.p[1]}\t${pt.p[2]}\t${pt.p[3]}\t${pt.v.toFixed(3)}\t${pt.i.toFixed(1)}\t${pt.r.toFixed(5)}\t${pt.rho.toFixed(2)}\t${pt.err.toFixed(2)}\t${(pt.ip ?? 0).toFixed(2)}\t${w.toFixed(3)}`
+      `${pt.id}\t${formatZ2DElectrode(pt.p[0], 'A')}\t${formatZ2DElectrode(pt.p[1], 'B')}\t${formatZ2DElectrode(pt.p[2], 'M')}\t${formatZ2DElectrode(pt.p[3], 'N')}\t${pt.v.toFixed(3)}\t${pt.i.toFixed(1)}\t${pt.r.toFixed(5)}\t${pt.rho.toFixed(2)}\t${pt.err.toFixed(2)}\t${(pt.ip ?? 0).toFixed(2)}\t${w.toFixed(3)}`
     );
   });
 
@@ -725,14 +821,18 @@ export function formatDAT_Res2DInv(jobName: string, points: QuadripolePoint[], c
 
   // Data points
   points.forEach((pt) => {
-    const aElectrodeDiff = Math.abs(pt.p[0] - pt.p[1]) || 1;
-    const aMult = pt.p[1] === 0 ? Math.abs(pt.p[2] - pt.p[3]) : aElectrodeDiff;
+    const pA = isRemoteElectrode(pt.p[0]) ? 0 : (pt.p[0] as number);
+    const pB = isRemoteElectrode(pt.p[1]) ? 0 : (pt.p[1] as number);
+    const pM = isRemoteElectrode(pt.p[2]) ? 0 : (pt.p[2] as number);
+    const pN = isRemoteElectrode(pt.p[3]) ? 0 : (pt.p[3] as number);
+    const aElectrodeDiff = Math.abs(pA - pB) || 1;
+    const aMult = isRemoteElectrode(pt.p[1]) ? Math.abs(pM - pN) : aElectrodeDiff;
     const aM = aMult * spacing;
     let n = 1;
-    if (pt.p[1] === 0) {
-      n = Math.max(1, Math.round(Math.abs(pt.p[2] - pt.p[0]) / aMult));
+    if (isRemoteElectrode(pt.p[1])) {
+      n = Math.max(1, Math.round(Math.abs(pM - pA) / Math.max(1, aMult)));
     } else {
-      n = Math.max(1, Math.round(Math.abs(pt.p[2] - pt.p[1]) / aMult));
+      n = Math.max(1, Math.round(Math.abs(pM - pB) / Math.max(1, aMult)));
     }
 
     const xOut = pt.x + x0;
@@ -796,17 +896,28 @@ export function generateStandardFilename(params: {
  * Native hardware stream format: JSONL (Spec §2.5)
  * One JSON header record followed by one JSON quadripole record per line.
  */
-export function formatJSONL(jobName: string, points: QuadripolePoint[], config: SequenceConfig): string {
+export function formatJSONL(
+  jobName: string,
+  points: QuadripolePoint[],
+  config: SequenceConfig,
+  meta?: { driver?: string; sid?: number; fwVersion?: string; mainsHz?: 50 | 60 }
+): string {
+  const mainsHz = meta?.mainsHz ?? config.mainsHz ?? 50;
   const header = JSON.stringify({
     recordType: 'survey_header',
     schema: 'ert-ip-jsonl-v1',
     jobName,
+    driver: meta?.driver || 'sim',
+    sid: meta?.sid ?? 0,
+    fw_version: meta?.fwVersion ?? '1.0',
+    mains_hz: mainsHz,
+    drate: getMainsDrateCode(mainsHz),
     electrodes: config.electrodes,
     spacingM: config.spacing,
     arrayType: config.arrayType,
     isIP: Boolean(config.isIP),
     ipCycleSec: config.ipCycle ?? 2.0,
-    tHalfMs: config.tHalfMs ?? Math.round((config.ipCycle ?? 2.0) * 1000),
+    tHalfMs: config.tHalfMs ?? snapToMainsGridMs((config.ipCycle ?? 2.0) * 1000, mainsHz),
     ipWindows: config.ipWindows ?? [100, 200, 400, 400, 400, 400],
     maxCurrentMa: Math.min(200, config.maxCurrent ?? 200),
     maxVoltageVp: 420,
@@ -820,10 +931,11 @@ export function formatJSONL(jobName: string, points: QuadripolePoint[], config: 
     JSON.stringify({
       recordType: 'quadripole',
       id: p.id,
-      a: p.p[0],
-      b: p.p[1],
-      m: p.p[2],
-      n: p.p[3],
+      utc_ms: p.utcMs ?? null,
+      a: isRemoteElectrode(p.p[0]) ? null : p.p[0],
+      b: isRemoteElectrode(p.p[1]) ? null : p.p[1],
+      m: isRemoteElectrode(p.p[2]) ? null : p.p[2],
+      n: isRemoteElectrode(p.p[3]) ? null : p.p[3],
       x_m: p.x,
       z_m: p.z,
       v_mv: p.v,
@@ -832,7 +944,10 @@ export function formatJSONL(jobName: string, points: QuadripolePoint[], config: 
       r_ohm: p.r,
       rho_ohm_m: p.rho,
       err_pct: p.err,
-      weight: typeof p.weight === 'number' ? p.weight : computeReadingWeight(p.err),
+      weight:
+        typeof p.weight === 'number'
+          ? p.weight
+          : computeReadingWeight(p.err, { vMv: p.v, k: p.k, r: p.r }),
       cycles: p.cycles,
       ip_mv_v: p.ip ?? null,
       ip_decay: p.ipDecay ?? null,
@@ -848,13 +963,13 @@ export function formatJSONL(jobName: string, points: QuadripolePoint[], config: 
  * Export format: CSV standard table
  */
 export function formatCSV(points: QuadripolePoint[]): string {
-  const headers = ['ID', 'A', 'B', 'M', 'N', 'X_mid_m', 'Z_depth_m', 'V_mV', 'I_mA', 'K_factor', 'R_ohm', 'App_Rho_OhmM', 'Error_pct', 'Weight', 'Cycles', 'IP_mV_V', 'SP_mV'];
+  const headers = ['ID', 'A', 'B', 'M', 'N', 'X_mid_m', 'Z_depth_m', 'V_mV', 'I_mA', 'K_factor', 'R_ohm', 'App_Rho_OhmM', 'Error_pct', 'Weight', 'Cycles', 'IP_mV_V', 'SP_mV', 'UTC_ms'];
   const rows = points.map((p) => [
     p.id,
-    p.p[0],
-    p.p[1],
-    p.p[2],
-    p.p[3],
+    isRemoteElectrode(p.p[0]) ? '*' : p.p[0],
+    isRemoteElectrode(p.p[1]) ? '*C2' : p.p[1],
+    isRemoteElectrode(p.p[2]) ? '*' : p.p[2],
+    isRemoteElectrode(p.p[3]) ? '*' : p.p[3],
     p.x,
     p.z,
     p.v,
@@ -863,10 +978,11 @@ export function formatCSV(points: QuadripolePoint[]): string {
     p.r,
     p.rho,
     p.err,
-    typeof p.weight === 'number' ? p.weight : computeReadingWeight(p.err),
+    typeof p.weight === 'number' ? p.weight : computeReadingWeight(p.err, { vMv: p.v, k: p.k, r: p.r }),
     p.cycles,
     p.ip ?? '',
     p.sp ?? '',
+    p.utcMs ?? '',
   ]);
   return [headers.join(','), ...rows.map((r) => r.join(','))].join('\n');
 }
@@ -893,14 +1009,18 @@ export function getSequenceLevelsBreakdown(
   const groupMap = new Map<string, QuadripolePoint[]>();
 
   points.forEach((pt) => {
-    const aElectrodeDiff = Math.abs(pt.p[0] - pt.p[1]) || 1;
-    // For pole-dipole where B=0, rx dipole length is |M - N|
-    const aMult = pt.p[1] === 0 ? Math.abs(pt.p[2] - pt.p[3]) : aElectrodeDiff;
+    const pA = isRemoteElectrode(pt.p[0]) ? 0 : (pt.p[0] as number);
+    const pB = isRemoteElectrode(pt.p[1]) ? 0 : (pt.p[1] as number);
+    const pM = isRemoteElectrode(pt.p[2]) ? 0 : (pt.p[2] as number);
+    const pN = isRemoteElectrode(pt.p[3]) ? 0 : (pt.p[3] as number);
+    const aElectrodeDiff = Math.abs(pA - pB) || 1;
+    // For pole-dipole where B is remote, rx dipole length is |M - N|
+    const aMult = isRemoteElectrode(pt.p[1]) ? Math.abs(pM - pN) : aElectrodeDiff;
     let n = 1;
-    if (pt.p[1] === 0) {
-      n = Math.max(1, Math.round(Math.abs(pt.p[2] - pt.p[0]) / aMult));
+    if (isRemoteElectrode(pt.p[1])) {
+      n = Math.max(1, Math.round(Math.abs(pM - pA) / Math.max(1, aMult)));
     } else {
-      n = Math.max(1, Math.round(Math.abs(pt.p[2] - pt.p[1]) / aMult));
+      n = Math.max(1, Math.round(Math.abs(pM - pB) / Math.max(1, aMult)));
     }
 
     const key = `${aMult}-${n}`;
@@ -922,8 +1042,8 @@ export function getSequenceLevelsBreakdown(
     let maxSpan = 0;
     const txSet = new Set<string>();
     pts.forEach((p) => {
-      txSet.add(`${p.p[0]}-${p.p[1]}`);
-      const valid = p.p.filter((e) => e > 0);
+      txSet.add(`${p.p[0] ?? 'INF'}-${p.p[1] ?? 'INF'}`);
+      const valid = p.p.filter((e): e is number => typeof e === 'number' && Number.isFinite(e) && e > 0);
       if (valid.length >= 2) {
         const span = (Math.max(...valid) - Math.min(...valid)) * unitSpacing;
         if (span > maxSpan) maxSpan = span;
@@ -986,5 +1106,28 @@ export function calculateSurveyDurationBreakdown(
     activeMinutes: options.isIP ? ipMinutes : dcMinutes,
     dcFormula: `${distinctTxDipoles} disparos × (${avgStacks} stacks × ${measureTime}s + 0.8s conmutación) = ${Math.round(dcTotalSec)}s`,
     ipFormula: `${distinctTxDipoles} disparos × (${avgStacks} stacks × [4 × ${ipCycle}s] + 1.0s conmutación) = ${Math.round(ipTotalSec)}s`,
+  };
+}
+
+/**
+ * Estimates worst-case minimum ΔV (mV) at nMax for a conservative 50 Ω·m half-space
+ * so PreFlight can warn before acquisition if signal drops below 0.1 mV ADC noise floor.
+ */
+export function estimateMinDeltaVMv(config: SequenceConfig, refRhoOhmM = 50): {
+  minDeltaVMv: number;
+  maxAbsK: number;
+  iSetMa: number;
+} {
+  const pts = generateSequence(config);
+  const iSetMa = Math.max(1, Math.min(200, config.maxCurrent ?? 200));
+  if (pts.length === 0) {
+    return { minDeltaVMv: 0, maxAbsK: 1, iSetMa };
+  }
+  const maxAbsK = Math.max(...pts.map((p) => Math.abs(p.k || 1)));
+  const minDeltaVMv = Number(((refRhoOhmM / Math.max(1, maxAbsK)) * iSetMa).toFixed(3));
+  return {
+    minDeltaVMv,
+    maxAbsK: Number(maxAbsK.toFixed(1)),
+    iSetMa,
   };
 }

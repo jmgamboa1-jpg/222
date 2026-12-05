@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useState } from 'react';
 import {
   CheckCircle2,
   Download,
@@ -8,6 +8,7 @@ import {
   X,
   Layers,
   ArrowRight,
+  AlertTriangle,
 } from 'lucide-react';
 import { SequenceConfig, QuadripolePoint } from '../utils/ert-math';
 
@@ -18,6 +19,7 @@ interface SurveyFinalizedModalProps {
   points: QuadripolePoint[];
   currentIndex: number;
   savedFilename?: string | null;
+  isSimulator?: boolean;
   isSunlightMode: boolean;
   onOpenQCReport: () => void;
   onGoToFiles: () => void;
@@ -30,10 +32,13 @@ export const SurveyFinalizedModal: React.FC<SurveyFinalizedModalProps> = ({
   points,
   currentIndex,
   savedFilename,
+  isSimulator,
   isSunlightMode,
   onOpenQCReport,
   onGoToFiles,
 }) => {
+  const [confirmSimZ2D, setConfirmSimZ2D] = useState(false);
+
   if (!isOpen) return null;
 
   const recordedPoints = points.length > 0 ? points.length : currentIndex;
@@ -42,8 +47,9 @@ export const SurveyFinalizedModal: React.FC<SurveyFinalizedModalProps> = ({
   const totalLength = (config.electrodes - 1) * config.spacing;
   const targetFile = savedFilename || `${config.jobName}.jsonl`;
   const baseName = targetFile.replace(/\.[^.]+$/, '');
+  const isSimDataset = Boolean(isSimulator) || targetFile.startsWith('SIM-');
 
-  const handleDownload = (format: 'jsonl' | 'dat' | 'z2d' | 'csv') => {
+  const triggerDownload = (format: 'jsonl' | 'dat' | 'z2d' | 'csv') => {
     const filename = `${baseName}.${format}`;
     const x0Param = (format === 'z2d' || format === 'dat') && config.x0OffsetM ? `&x0=${encodeURIComponent(config.x0OffsetM)}` : '';
     const url = `/api/files/${encodeURIComponent(targetFile)}/export?format=${format}${x0Param}`;
@@ -53,6 +59,15 @@ export const SurveyFinalizedModal: React.FC<SurveyFinalizedModalProps> = ({
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
+  };
+
+  const handleDownload = (format: 'jsonl' | 'dat' | 'z2d' | 'csv') => {
+    if (format === 'z2d' && isSimDataset && !confirmSimZ2D) {
+      setConfirmSimZ2D(true);
+      return;
+    }
+    setConfirmSimZ2D(false);
+    triggerDownload(format);
   };
 
   return (
@@ -76,7 +91,7 @@ export const SurveyFinalizedModal: React.FC<SurveyFinalizedModalProps> = ({
             </div>
             <div>
               <h2 className="text-base font-bold uppercase tracking-tight">Levantamiento Finalizado</h2>
-              <p className="text-xs opacity-75">Archivo registrado y verificado en memoria interna</p>
+              <p className="text-xs opacity-75">Archivo registrado y verificado en disco</p>
             </div>
           </div>
           <button
@@ -124,7 +139,7 @@ export const SurveyFinalizedModal: React.FC<SurveyFinalizedModalProps> = ({
           >
             <span className="text-[10px] opacity-70 block uppercase">Puntos Medidos</span>
             <span className={`text-sm font-bold ${isSunlightMode ? 'text-sky-800' : 'text-cyan-400'}`}>
-              {recordedPoints} quadripolos
+              {recordedPoints} cuadripolos
             </span>
           </div>
 
@@ -133,7 +148,7 @@ export const SurveyFinalizedModal: React.FC<SurveyFinalizedModalProps> = ({
               isSunlightMode ? 'bg-slate-50 border-black' : 'bg-[#0f1a2a] border-[#1e2f47]'
             }`}
           >
-            <span className="text-[10px] opacity-70 block uppercase">Error Repeat Promedio</span>
+            <span className="text-[10px] opacity-70 block uppercase">Repetibilidad Media</span>
             <span className={`text-sm font-bold ${isSunlightMode ? 'text-emerald-800' : 'text-emerald-400'}`}>
               {avgErr}%
             </span>
@@ -159,6 +174,35 @@ export const SurveyFinalizedModal: React.FC<SurveyFinalizedModalProps> = ({
             </span>
           </div>
         </div>
+
+        {confirmSimZ2D && (
+          <div
+            className={`p-3 rounded-xl border text-xs flex flex-col gap-2 ${
+              isSunlightMode ? 'bg-amber-100 border-amber-700 text-amber-950' : 'bg-amber-950/60 border-amber-600 text-amber-200'
+            }`}
+          >
+            <div className="flex items-start gap-2 font-bold">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>Advertencia: Este archivo contiene datos sintéticos de SimDriver ({targetFile}). ¿Confirmas exportar formato .z2d?</span>
+            </div>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setConfirmSimZ2D(false)}
+                className="px-2.5 py-1 rounded border text-[11px] font-bold cursor-pointer"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                onClick={() => handleDownload('z2d')}
+                className="px-2.5 py-1 rounded bg-amber-600 text-white text-[11px] font-bold cursor-pointer"
+              >
+                Confirmar .Z2D Simulado
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* Direct Download Options */}
         <div className="flex flex-col gap-1.5">
@@ -218,7 +262,7 @@ export const SurveyFinalizedModal: React.FC<SurveyFinalizedModalProps> = ({
           </div>
         </div>
 
-        {/* Navigation & QC Cert actions */}
+        {/* Navigation & Field Report actions */}
         <div className="flex flex-col sm:flex-row items-center gap-2 pt-2 border-t mt-1">
           <button
             onClick={() => {
@@ -232,7 +276,7 @@ export const SurveyFinalizedModal: React.FC<SurveyFinalizedModalProps> = ({
             }`}
           >
             <ShieldCheck className={`w-4 h-4 ${isSunlightMode ? 'text-emerald-800' : 'text-emerald-400'}`} />
-            <span>Ver Certificado QC</span>
+            <span>Ver Reporte de Campo</span>
           </button>
 
           <button

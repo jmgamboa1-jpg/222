@@ -7,13 +7,23 @@ import {
   ArrowRight,
 } from 'lucide-react';
 
+export interface PreFlightCheckItem {
+  pass: boolean;
+  title: string;
+  detail: string;
+}
+
 export interface PreFlightCheckData {
   allPassed: boolean;
   blockReason: string;
   checks: {
-    contact: { pass: boolean; title: string; detail: string };
-    battery: { pass: boolean; title: string; detail: string };
-    memory: { pass: boolean; title: string; detail: string };
+    link: PreFlightCheckItem;
+    estop: PreFlightCheckItem;
+    armed: PreFlightCheckItem;
+    contact: PreFlightCheckItem;
+    battery: PreFlightCheckItem;
+    memory: PreFlightCheckItem;
+    deltaV: PreFlightCheckItem;
   };
 }
 
@@ -21,7 +31,7 @@ interface PreFlightModalProps {
   isOpen: boolean;
   onClose: () => void;
   data: PreFlightCheckData | null;
-  onArmAndStart: () => void;
+  onAuthorizeStart: () => void;
   onGoToContact: () => void;
   isSunlightMode: boolean;
 }
@@ -30,33 +40,38 @@ export const PreFlightModal: React.FC<PreFlightModalProps> = ({
   isOpen,
   onClose,
   data,
-  onArmAndStart,
+  onAuthorizeStart,
   onGoToContact,
   isSunlightMode,
 }) => {
   if (!isOpen || !data) return null;
 
-  const checksList = [
+  const checksList: {
+    id: string;
+    info: PreFlightCheckItem;
+    actionLabel?: string;
+    onAction?: () => void;
+  }[] = [
+    { id: 'link', info: data.checks.link },
+    { id: 'estop', info: data.checks.estop },
+    { id: 'armed', info: data.checks.armed },
     {
       id: 'contact',
       info: data.checks.contact,
       actionLabel: 'Ver Contactos',
       onAction: onGoToContact,
     },
-    {
-      id: 'battery',
-      info: data.checks.battery,
-    },
-    {
-      id: 'memory',
-      info: data.checks.memory,
-    },
-  ];
+    { id: 'battery', info: data.checks.battery },
+    { id: 'memory', info: data.checks.memory },
+    { id: 'deltaV', info: data.checks.deltaV },
+  ].filter((item) => Boolean(item.info));
+
+  const passedCount = checksList.filter((c) => c.info.pass).length;
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-5 bg-black/85 backdrop-blur-sm">
       <div
-        className={`w-full max-w-lg rounded-2xl border p-5 shadow-2xl transition-colors font-mono flex flex-col gap-4 ${
+        className={`w-full max-w-lg rounded-2xl border p-5 shadow-2xl transition-colors font-mono flex flex-col gap-4 max-h-[92vh] overflow-y-auto ${
           isSunlightMode
             ? 'bg-white border-black text-black'
             : 'bg-[#0a111c] border-[#1f334f] text-white'
@@ -76,10 +91,10 @@ export const PreFlightModal: React.FC<PreFlightModalProps> = ({
             </div>
             <div>
               <h3 className="text-sm sm:text-base font-black tracking-tight uppercase">
-                Lista de Verificación Pre-Vuelo
+                Lista de Verificación Pre-Vuelo (7 Puntos)
               </h3>
               <p className="text-[10px] opacity-70">
-                Consola ERT/IP · Enclavamiento de Seguridad y Control de Hardware
+                Consola ERT/IP · Interlock Físico, Lazo C1–C2 y Señal ΔV
               </p>
             </div>
           </div>
@@ -109,26 +124,26 @@ export const PreFlightModal: React.FC<PreFlightModalProps> = ({
         >
           {data.allPassed ? (
             <>
-              <CheckCircle2 className="w-5 h-5 text-emerald-400 shrink-0" />
+              <CheckCircle2 className="w-5 h-5 text-emerald-500 shrink-0" />
               <div>
-                <strong>LISTA DE PRE-VUELO CONFORME (3/3)</strong>
+                <strong>PRE-VUELO CONFORME ({passedCount}/{checksList.length})</strong>
                 <p className="text-[10.5px] opacity-90 mt-0.5">
-                  Todos los sistemas verificados. Listo para armar el transmisor e inyectar corriente.
+                  Hardware armado físicamente y umbrales dinámicos verificados. Listo para autorizar inicio.
                 </p>
               </div>
             </>
           ) : (
             <>
-              <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0" />
+              <AlertTriangle className="w-5 h-5 text-amber-500 shrink-0" />
               <div>
-                <strong>INYECCIÓN BLOQUEADA POR SEGURIDAD</strong>
+                <strong>INYECCIÓN BLOQUEADA ({passedCount}/{checksList.length})</strong>
                 <p className="text-[10.5px] opacity-90 mt-0.5">{data.blockReason}</p>
               </div>
             </>
           )}
         </div>
 
-        {/* 3 Checklist Items */}
+        {/* 7 Checklist Items */}
         <div className="space-y-2">
           {checksList.map(({ id, info, actionLabel, onAction }) => (
             <div
@@ -166,7 +181,11 @@ export const PreFlightModal: React.FC<PreFlightModalProps> = ({
                     onClose();
                     onAction();
                   }}
-                  className="px-2.5 py-1 rounded text-[10px] font-bold bg-amber-500/20 text-amber-300 border border-amber-400/50 hover:bg-amber-500/30 shrink-0 flex items-center gap-1 cursor-pointer"
+                  className={`px-2.5 py-1 rounded text-[10px] font-bold border shrink-0 flex items-center gap-1 cursor-pointer ${
+                    isSunlightMode
+                      ? 'bg-amber-200 text-amber-950 border-amber-700 hover:bg-amber-300'
+                      : 'bg-amber-500/20 text-amber-300 border-amber-400/50 hover:bg-amber-500/30'
+                  }`}
                 >
                   <span>{actionLabel}</span>
                   <ArrowRight className="w-2.5 h-2.5" />
@@ -179,7 +198,7 @@ export const PreFlightModal: React.FC<PreFlightModalProps> = ({
         {/* Footer Actions */}
         <div className="flex items-center justify-between pt-2 border-t border-slate-700/50">
           <span className="text-[10px] opacity-60">
-            420 V / 84 W Interlock
+            420 V / 84 W Interlock Físico
           </span>
           <div className="flex items-center gap-2">
             <button
@@ -198,7 +217,7 @@ export const PreFlightModal: React.FC<PreFlightModalProps> = ({
               disabled={!data.allPassed}
               onClick={() => {
                 onClose();
-                onArmAndStart();
+                onAuthorizeStart();
               }}
               className={`px-4 py-1.5 rounded-xl text-xs font-black flex items-center gap-1.5 transition-all ${
                 data.allPassed
@@ -207,7 +226,7 @@ export const PreFlightModal: React.FC<PreFlightModalProps> = ({
               }`}
             >
               <Zap className="w-3.5 h-3.5 fill-current" />
-              <span>ARMAR TX Y DISPARAR</span>
+              <span>AUTORIZAR INICIO</span>
             </button>
           </div>
         </div>

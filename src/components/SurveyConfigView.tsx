@@ -1,5 +1,12 @@
 import React, { useState, useEffect } from 'react';
-import { SequenceConfig } from '../utils/ert-math';
+import {
+  SequenceConfig,
+  computeDynamicContactThresholds,
+  getMainsDrateCode,
+  snapToMainsGridMs,
+} from '../utils/ert-math';
+import { apiFetch } from '../utils/api-client';
+import type { DriverCapabilities } from '../hw/driver';
 import {
   Sliders,
   Play,
@@ -14,6 +21,7 @@ import {
   Info,
   TrendingUp,
   Lock,
+  Save,
 } from 'lucide-react';
 
 interface LevelRow {
@@ -58,13 +66,17 @@ interface SurveyConfigViewProps {
     optimalCount: number;
     acceptableCount: number;
     criticalCount: number;
-    over10k: number;
-    medianKohm: number;
+    medianKohm?: number;
+    acceptableKohm?: number;
+    badLoops?: { c1: number; c2: number; loopKohm: number }[];
+    badElectrodes?: { electrode: number; resistanceKohm: number }[];
     maxCurrentEstimMa: number;
   } | null;
   onGoToContactTest?: () => void;
   isRunning?: boolean;
   isArmed?: boolean;
+  driverCapabilities?: DriverCapabilities | null;
+  vbusV?: number;
 }
 
 interface HardwareCapabilities {
@@ -101,11 +113,6 @@ function normalizeUiArray(arr?: string): 'dd' | 'wenner' | 'wenner_schlumberger'
   return 'dd';
 }
 
-function snapUiTo20Ms(ms: number): number {
-  const safe = Number.isFinite(ms) ? Math.max(20, ms) : 2000;
-  return Math.max(20, Math.round(safe / 20) * 20);
-}
-
 export const SurveyConfigView: React.FC<SurveyConfigViewProps> = ({
   config,
   onSaveConfig,
@@ -116,10 +123,15 @@ export const SurveyConfigView: React.FC<SurveyConfigViewProps> = ({
   onGoToContactTest,
   isRunning,
   isArmed,
+  driverCapabilities: propDriverCaps,
+  vbusV,
 }) => {
   const isLocked = Boolean(isRunning || isArmed);
   const [rhoEstOhmM, setRhoEstOhmM] = useState<number>(20);
   const [capabilities, setCapabilities] = useState<HardwareCapabilities>(DEFAULT_CAPABILITIES);
+  const [fetchedDriverCaps, setFetchedDriverCaps] = useState<DriverCapabilities | null>(null);
+  const driverCaps = propDriverCaps ?? fetchedDriverCaps;
+  const initialMainsHz: 50 | 60 = config.mainsHz === 60 ? 60 : 50;
   const [form, setForm] = useState<SequenceConfig & { jobName: string }>({
     ...config,
     arrayType: normalizeUiArray(config.arrayType),
@@ -127,7 +139,8 @@ export const SurveyConfigView: React.FC<SurveyConfigViewProps> = ({
     maxCurrent: Math.max(1, Math.min(200, config.maxCurrent ?? 200)),
     nMin: Math.max(1, Math.min(10, config.nMin ?? 1)),
     nMax: Math.min(10, Math.max(config.nMin ?? 1, config.nMax ?? 8)),
-    tHalfMs: snapUiTo20Ms(config.tHalfMs ?? (config.ipCycle ?? 2.0) * 1000),
+    mainsHz: initialMainsHz,
+    tHalfMs: snapToMainsGridMs(config.tHalfMs ?? (config.ipCycle ?? 2.0) * 1000, initialMainsHz),
     ipWindows: config.ipWindows ?? [...DEFAULT_CAPABILITIES.ip_windows_default_ms],
     minStacks: config.minStacks ?? 2,
     maxStacks: config.maxStacks ?? 6,
@@ -149,6 +162,7 @@ export const SurveyConfigView: React.FC<SurveyConfigViewProps> = ({
 
   // Hardware synchronization states
   const [isApplyingHw, setIsApplyingHw] = useState(false);
+  const [isSavingConfig, setIsSavingConfig] = useState(false);
   const [hwStatusMsg, setHwStatusMsg] = useState<string | null>(null);
   const [readbackData, setReadbackData] = useState<any | null>(null);
   const [isReadingBack, setIsReadingBack] = useState(false);
@@ -157,8 +171,13 @@ export const SurveyConfigView: React.FC<SurveyConfigViewProps> = ({
     fetch('/api/config')
       .then((r) => r.json())
       .then((data) => {
-        if (data?.status === 'ok' && data.capabilities) {
-          setCapabilities({ ...DEFAULT_CAPABILITIES, ...data.capabilities });
+        if (data?.status === 'ok') {
+          if (data.capabilities) {
+            setCapabilities({ ...DEFAULT_CAPABILITIES, ...data.capabilities });
+          }
+          if (data.driverCapabilities) {
+            setFetchedDriverCaps(data.driverCapabilities);
+          }
         }
       })
       .catch(() => {});
@@ -166,7 +185,7 @@ export const SurveyConfigView: React.FC<SurveyConfigViewProps> = ({
 
   const calculateSequence = async (targetCfg: typeof form) => {
     try {
-      const res = await fetch('/api/survey/sequence', {
+      const res = await apiFetch('/api/survey/sequence', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(targetCfg),
@@ -183,7 +202,8 @@ export const SurveyConfigView: React.FC<SurveyConfigViewProps> = ({
   useEffect(() => {
     const nMin = Math.max(1, Math.min(capabilities.pole_dipole_n_max, config.nMin ?? 1));
     const nMax = Math.min(capabilities.pole_dipole_n_max, Math.max(nMin, config.nMax ?? 8));
-    const tHalfMs = snapUiTo20Ms(config.tHalfMs ?? (config.ipCycle ?? 2.0) * 1000);
+    const mainsHz: 50 | 60 = config.mainsHz === 60 ? 60 : 50;
+    const tHalfMs = snapToMainsGridMs(config.tHalfMs ?? (config.ipCycle ?? 2.0) * 1000, mainsHz);
     const normalized: SequenceConfig & { jobName: string } = {
       ...config,
       arrayType: normalizeUiArray(config.arrayType),
@@ -191,6 +211,7 @@ export const SurveyConfigView: React.FC<SurveyConfigViewProps> = ({
       maxCurrent: Math.max(1, Math.min(capabilities.i_max_ma, config.maxCurrent ?? capabilities.i_max_ma)),
       nMin,
       nMax,
+      mainsHz,
       tHalfMs,
       ipCycle: Number((tHalfMs / 1000).toFixed(2)),
       ipWindows: config.ipWindows ?? [...capabilities.ip_windows_default_ms],
@@ -214,6 +235,8 @@ export const SurveyConfigView: React.FC<SurveyConfigViewProps> = ({
 
   const handleChange = (field: string, value: any) => {
     const updated = { ...form, [field]: value };
+    const nextMainsHz: 50 | 60 = (field === 'mainsHz' ? Number(value) : updated.mainsHz) === 60 ? 60 : 50;
+    updated.mainsHz = nextMainsHz;
     if (field === 'arrayType') {
       updated.arrayType = normalizeUiArray(String(value));
     }
@@ -229,13 +252,18 @@ export const SurveyConfigView: React.FC<SurveyConfigViewProps> = ({
       const minVal = Math.max(1, updated.nMin || 1);
       updated.nMax = Math.max(minVal, Math.min(capabilities.pole_dipole_n_max, Number(value) || 8));
     }
+    if (field === 'mainsHz') {
+      const snapped = snapToMainsGridMs(updated.tHalfMs ?? (updated.ipCycle || 2.0) * 1000, nextMainsHz);
+      updated.tHalfMs = snapped;
+      updated.ipCycle = Number((snapped / 1000).toFixed(2));
+    }
     if (field === 'tHalfMs') {
-      const snapped = snapUiTo20Ms(Number(value));
+      const snapped = snapToMainsGridMs(Number(value), nextMainsHz);
       updated.tHalfMs = snapped;
       updated.ipCycle = Number((snapped / 1000).toFixed(2));
     }
     if (field === 'ipCycle') {
-      const snapped = snapUiTo20Ms(Number(value) * 1000);
+      const snapped = snapToMainsGridMs(Number(value) * 1000, nextMainsHz);
       updated.tHalfMs = snapped;
       updated.ipCycle = Number((snapped / 1000).toFixed(2));
     }
@@ -328,13 +356,28 @@ export const SurveyConfigView: React.FC<SurveyConfigViewProps> = ({
     calculateSequence(updated);
   };
 
-  // Send hardware acquisition settings to ERT/IP controller registers
+  const handleSaveTendidoOnly = async () => {
+    setIsSavingConfig(true);
+    setHwStatusMsg(null);
+    try {
+      await onSaveConfig(form);
+      setHwStatusMsg('✓ Tendido guardado en el gateway (se enviará en START_SEQUENCE).');
+      setTimeout(() => setHwStatusMsg(null), 4000);
+    } catch (e) {
+      console.error(e);
+      setHwStatusMsg('Error guardando parámetros del tendido.');
+    } finally {
+      setIsSavingConfig(false);
+    }
+  };
+
+  // Send hardware acquisition settings to ERT/IP controller registers (when supported by driver)
   const handleApplyHardware = async () => {
     setIsApplyingHw(true);
     setHwStatusMsg(null);
     try {
       await onSaveConfig(form);
-      const res = await fetch('/api/instrument/apply-hardware-settings', {
+      const res = await apiFetch('/api/instrument/apply-hardware-settings', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(form),
@@ -343,6 +386,8 @@ export const SurveyConfigView: React.FC<SurveyConfigViewProps> = ({
       if (data.status === 'ok') {
         setHwStatusMsg('✓ Registros de hardware programados (Stacks, Tiempos, Umbrales).');
         setTimeout(() => setHwStatusMsg(null), 4000);
+      } else if (data.error) {
+        setHwStatusMsg(`Aviso: ${data.error}`);
       }
     } catch (e) {
       console.error(e);
@@ -368,24 +413,15 @@ export const SurveyConfigView: React.FC<SurveyConfigViewProps> = ({
     }
   };
 
-  // Determine QC gate status
+  const dynThresholds = computeDynamicContactThresholds(vbusV && vbusV > 0 ? vbusV : 420, form.maxCurrent ?? 200);
+  const acceptableLoopKohm = contactSummary?.acceptableKohm ?? dynThresholds.acceptableKohm;
+
+  // Determine dynamic QC gate status (0.8 · R_max on C1–C2 loop)
   const isQcReady = Boolean(
     contactSummary &&
-    (
-      (contactSummary as any).badElectrodes
-        ? (contactSummary as any).badElectrodes.length === 0
-        : true
-    ) &&
-    (
-      typeof (contactSummary as any).over5k === 'number'
-        ? (contactSummary as any).over5k === 0
-        : true
-    ) &&
-    (
-      typeof contactSummary.criticalCount === 'number'
-        ? contactSummary.criticalCount === 0
-        : true
-    )
+    (Array.isArray(contactSummary.badLoops) ? contactSummary.badLoops.length === 0 : true) &&
+    (Array.isArray(contactSummary.badElectrodes) ? contactSummary.badElectrodes.length === 0 : true) &&
+    (typeof contactSummary.criticalCount === 'number' ? contactSummary.criticalCount === 0 : true)
   );
   const isPoleArray = ['pole_dipole', 'pole-dipole', 'p-dd'].includes((form.arrayType || '').toLowerCase());
   const lineLengthM = (form.electrodes - 1) * (form.spacing || 5);
@@ -425,7 +461,7 @@ export const SurveyConfigView: React.FC<SurveyConfigViewProps> = ({
         >
           <Lock className="w-5 h-5 shrink-0" />
           <span>
-            Tendido bloqueado mientras el transmisor está armado o adquiriendo. Desarme TX o detenga la secuencia para editar parámetros.
+            Tendido bloqueado mientras el transmisor está armado físicamente o adquiriendo. Desarme TX o detenga la secuencia para editar parámetros.
           </span>
         </div>
       )}
@@ -453,14 +489,14 @@ export const SurveyConfigView: React.FC<SurveyConfigViewProps> = ({
             {isQcReady ? (
               <span className="hidden sm:flex items-center gap-1.5 text-[11px] font-mono font-bold text-emerald-400 bg-emerald-500/10 px-3 py-1.5 rounded-lg border border-emerald-500/30">
                 <CheckCircle className="w-3.5 h-3.5 text-emerald-400" />
-                QC de Picas Aprobado (&lt; 5.0 kΩ)
+                QC Aprobado (Lazo ≤ {acceptableLoopKohm} kΩ)
               </span>
             ) : (
               <button
                 type="button"
                 onClick={onGoToContactTest}
                 className="flex items-center gap-1.5 text-[11px] font-mono font-bold text-amber-300 bg-amber-500/15 hover:bg-amber-500/25 px-3 py-1.5 rounded-lg border border-amber-500/40 cursor-pointer"
-                title="Ir a QC de Picas para verificar resistencia de contacto antes de inyectar corriente"
+                title="Ir a QC de Picas para verificar la resistencia del lazo C1–C2 antes de inyectar corriente"
               >
                 <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
                 <span>QC Pendiente o Crítico</span>
@@ -470,7 +506,10 @@ export const SurveyConfigView: React.FC<SurveyConfigViewProps> = ({
 
             <button
               type="button"
-              onClick={onStartSurveyAfterConfig}
+              onClick={async () => {
+                await onSaveConfig(form);
+                onStartSurveyAfterConfig();
+              }}
               disabled={!isConnected || !isQcReady || isRunning}
               className={`flex items-center gap-2 px-4 py-2.5 rounded-xl text-sm font-bold min-h-[48px] transition-all border shadow ${
                 !isConnected || !isQcReady || isRunning
@@ -481,10 +520,10 @@ export const SurveyConfigView: React.FC<SurveyConfigViewProps> = ({
               }`}
               title={
                 !isQcReady
-                  ? 'Bloqueo de seguridad: Requiere QC de contacto aprobado (< 5.0 kΩ) antes de armar el transmisor'
+                  ? `Bloqueo de seguridad: Requiere QC de lazo C1–C2 ≤ ${acceptableLoopKohm} kΩ antes de iniciar`
                   : isRunning
                   ? 'Levantamiento en ejecución activa'
-                  : 'Iniciar adquisición de línea en consola ERT/IP'
+                  : 'Guardar configuración y verificar Pre-Vuelo para iniciar'
               }
             >
               {!isQcReady ? (
@@ -812,16 +851,18 @@ export const SurveyConfigView: React.FC<SurveyConfigViewProps> = ({
             )}
           </div>
 
-          {/* Measurement Time / TDIP t_half_ms (multiple of 20 ms) + ip_windows */}
+          {/* Measurement Time / TDIP t_half_ms + mainsHz */}
           <div>
             <label className="block text-xs font-bold tracking-wider mb-1 opacity-80">
               <span className="uppercase">{form.isIP ? 'Semiperiodo TDIP t_half' : 'Tiempo Medición DC'}</span>{' '}
-              <span className="normal-case font-normal">{form.isIP ? '(múltiplo 20 ms)' : '(s)'}</span>
+              <span className="normal-case font-normal">
+                {form.isIP ? `(múltiplo ${form.mainsHz === 60 ? '16.67' : '20'} ms)` : '(s)'}
+              </span>
             </label>
             {form.isIP ? (
               <>
                 <select
-                  value={snapUiTo20Ms(form.tHalfMs ?? (form.ipCycle || 2.0) * 1000)}
+                  value={snapToMainsGridMs(form.tHalfMs ?? (form.ipCycle || 2.0) * 1000, form.mainsHz === 60 ? 60 : 50)}
                   onChange={(e) => handleChange('tHalfMs', Number(e.target.value))}
                   className={`w-full rounded-lg px-3 py-2 text-xs border font-bold focus:outline-none ${
                     isSunlightMode
@@ -829,11 +870,21 @@ export const SurveyConfigView: React.FC<SurveyConfigViewProps> = ({
                       : 'bg-[#070e17] border-[#1b2e49] text-white'
                   }`}
                 >
-                  <option value={500}>500 ms (0.5 s · Rápido)</option>
-                  <option value={1000}>1000 ms (1.0 s · Ciclo corto)</option>
-                  <option value={2000}>2000 ms (2.0 s · Estándar 50/60 Hz)</option>
-                  <option value={4000}>4000 ms (4.0 s · Cole-Cole mineral)</option>
-                  <option value={8000}>8000 ms (8.0 s · Máximo rechazo telúrico)</option>
+                  <option value={snapToMainsGridMs(500, form.mainsHz === 60 ? 60 : 50)}>
+                    {snapToMainsGridMs(500, form.mainsHz === 60 ? 60 : 50)} ms (0.5 s · Rápido)
+                  </option>
+                  <option value={snapToMainsGridMs(1000, form.mainsHz === 60 ? 60 : 50)}>
+                    {snapToMainsGridMs(1000, form.mainsHz === 60 ? 60 : 50)} ms (1.0 s · Ciclo corto)
+                  </option>
+                  <option value={snapToMainsGridMs(2000, form.mainsHz === 60 ? 60 : 50)}>
+                    {snapToMainsGridMs(2000, form.mainsHz === 60 ? 60 : 50)} ms (2.0 s · Estándar {form.mainsHz || 50} Hz)
+                  </option>
+                  <option value={snapToMainsGridMs(4000, form.mainsHz === 60 ? 60 : 50)}>
+                    {snapToMainsGridMs(4000, form.mainsHz === 60 ? 60 : 50)} ms (4.0 s · Cole-Cole mineral)
+                  </option>
+                  <option value={snapToMainsGridMs(8000, form.mainsHz === 60 ? 60 : 50)}>
+                    {snapToMainsGridMs(8000, form.mainsHz === 60 ? 60 : 50)} ms (8.0 s · Máximo rechazo telúrico)
+                  </option>
                 </select>
                 <span className="text-[9.5px] opacity-70 block mt-1">
                   ip_windows: [{(form.ipWindows || capabilities.ip_windows_default_ms).join(', ')}] ms
@@ -850,11 +901,31 @@ export const SurveyConfigView: React.FC<SurveyConfigViewProps> = ({
                 }`}
               >
                 <option value={0.8}>0.8 s (Rápido)</option>
-                <option value={1.2}>1.2 s (Estándar - Rechazo 50/60 Hz)</option>
+                <option value={1.2}>1.2 s (Estándar - Rechazo {form.mainsHz || 50} Hz)</option>
                 <option value={2.0}>2.0 s (Alta relación señal/ruido)</option>
-                <option value={3.6}>3.6 s (Filtro 50/60 Hz industrial pesado)</option>
+                <option value={3.6}>3.6 s (Filtro {form.mainsHz || 50} Hz industrial pesado)</option>
               </select>
             )}
+          </div>
+
+          {/* Mains Rejection Frequency (50 Hz DRATE 0x63 vs 60 Hz DRATE 0x72) */}
+          <div>
+            <label className="block text-xs font-bold tracking-wider mb-1 opacity-80">
+              <span className="uppercase">Frecuencia de Red ADC</span>{' '}
+              <span className="normal-case font-normal">(DRATE {getMainsDrateCode(form.mainsHz === 60 ? 60 : 50)})</span>
+            </label>
+            <select
+              value={form.mainsHz === 60 ? 60 : 50}
+              onChange={(e) => handleChange('mainsHz', Number(e.target.value) === 60 ? 60 : 50)}
+              className={`w-full rounded-lg px-3 py-2 text-xs border font-bold focus:outline-none ${
+                isSunlightMode
+                  ? 'bg-slate-100 border-black text-black'
+                  : 'bg-[#070e17] border-[#1b2e49] text-white'
+              }`}
+            >
+              <option value={50}>50 Hz (DRATE 0x63 · paso 20 ms)</option>
+              <option value={60}>60 Hz (DRATE 0x72 · paso 16.67 ms)</option>
+            </select>
           </div>
 
           {/* Min & Max Stacks */}
@@ -897,7 +968,7 @@ export const SurveyConfigView: React.FC<SurveyConfigViewProps> = ({
           {/* Stack Error Threshold */}
           <div>
             <label className="block text-xs font-bold tracking-wider mb-1 opacity-80">
-              <span className="uppercase">Umbral Error Stack</span> <span className="normal-case font-normal">(RMS %)</span>
+              <span className="uppercase">Umbral err_thr Stack</span> <span className="normal-case font-normal">(Repetibilidad %)</span>
             </label>
             <select
               value={form.stackErrorThreshold ?? 2.0}
@@ -1115,109 +1186,139 @@ export const SurveyConfigView: React.FC<SurveyConfigViewProps> = ({
           </div>
         )}
 
-        {/* 5. Hardware Application & Read-Back Actions */}
-        <div
-          className={`mt-5 p-4 rounded-xl border ${
-            isSunlightMode ? 'bg-slate-50 border-black' : 'bg-[#08101a] border-[#16273e]'
-          }`}
-        >
-          <div className="flex flex-wrap items-center justify-between gap-3 mb-3 border-b border-slate-700/30 pb-2.5">
-            <div className="flex items-center gap-2">
-              <Cpu className="w-4 h-4 text-emerald-400" />
-              <h3 className="text-xs font-bold uppercase tracking-tight">
-                Sincronización de Parámetros de Hardware (JSONL §2.5)
-              </h3>
+        {/* 5. Hardware Application & Read-Back Actions (gated by driver.capabilities) */}
+        {(driverCaps?.applyHardwareSettings || driverCaps?.readback) ? (
+          <div
+            className={`mt-5 p-4 rounded-xl border ${
+              isSunlightMode ? 'bg-slate-50 border-black' : 'bg-[#08101a] border-[#16273e]'
+            }`}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-3 mb-3 border-b border-slate-700/30 pb-2.5">
+              <div className="flex items-center gap-2">
+                <Cpu className="w-4 h-4 text-emerald-400" />
+                <h3 className="text-xs font-bold uppercase tracking-tight">
+                  Sincronización de Parámetros de Hardware (JSONL §2.5)
+                </h3>
+              </div>
+              <span className="text-[10px] font-mono opacity-70">
+                Tx ≤ 84 W (420 V × 0.2 A) · Matriz de {form.electrodes === 24 ? '96' : '192'} relés · RX 1CH V+I
+              </span>
             </div>
-            <span className="text-[10px] font-mono opacity-70">
-              Tx ≤ 84 W (420 V × 0.2 A) · Matriz de {form.electrodes === 24 ? '96' : '192'} relés · RX 1CH V+I
-            </span>
-          </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-            {/* Step 1: Apply Hardware Settings */}
-            <div
-              className={`p-3 rounded-lg border flex flex-col justify-between ${
-                isSunlightMode ? 'bg-white border-slate-300' : 'bg-[#0b1422] border-[#1b2b41]'
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              {driverCaps?.applyHardwareSettings && (
+                <div
+                  className={`p-3 rounded-lg border flex flex-col justify-between ${
+                    isSunlightMode ? 'bg-white border-slate-300' : 'bg-[#0b1422] border-[#1b2b41]'
+                  }`}
+                >
+                  <div>
+                    <span className="text-[10px] font-bold uppercase tracking-wider text-emerald-400 block mb-1">
+                      Paso 1 · Registros de Hardware (Simulador)
+                    </span>
+                    <p className="text-[11px] opacity-80 leading-snug mb-3">
+                      Configura stacks mín/máx, umbral err_thr, tiempos de integración, rechazo {form.mainsHz || 50} Hz y límite Tx (1–200 mA).
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleApplyHardware}
+                    disabled={isApplyingHw || isLocked}
+                    className={`w-full min-h-[48px] py-2.5 px-3 rounded-xl text-sm font-bold border transition-colors flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed ${
+                      isSunlightMode
+                        ? 'bg-emerald-100 hover:bg-emerald-200 border-black text-emerald-950'
+                        : 'bg-emerald-600/20 hover:bg-emerald-600/35 border-emerald-500/50 text-emerald-300'
+                    }`}
+                  >
+                    <Sliders className={`w-4 h-4 ${isApplyingHw ? 'animate-spin' : ''}`} />
+                    <span>{isApplyingHw ? 'Aplicando...' : 'Aplicar Parámetros de Hardware'}</span>
+                  </button>
+                </div>
+              )}
+
+              {driverCaps?.readback && (
+                <div
+                  className={`p-3 rounded-lg border flex flex-col justify-between ${
+                    isSunlightMode ? 'bg-white border-slate-300' : 'bg-[#0b1422] border-[#1b2b41]'
+                  }`}
+                >
+                  <div>
+                    <span className="text-[10px] font-bold uppercase tracking-wider text-amber-400 block mb-1">
+                      Paso 2 · Verificación Read-Back (Simulador)
+                    </span>
+                    <p className="text-[11px] opacity-80 leading-snug mb-3">
+                      Consulta de vuelta los registros locales para confirmar sincronización antes del disparo.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleReadback}
+                    disabled={isReadingBack}
+                    className={`w-full min-h-[48px] py-2 px-3 rounded-lg text-xs font-bold border transition-colors flex items-center justify-center gap-1.5 cursor-pointer ${
+                      isSunlightMode
+                        ? 'bg-amber-100 hover:bg-amber-200 border-black text-amber-950'
+                        : 'bg-amber-600/20 hover:bg-amber-600/35 border-amber-500/50 text-amber-300'
+                    }`}
+                  >
+                    <RotateCw className={`w-3.5 h-3.5 ${isReadingBack ? 'animate-spin' : ''}`} />
+                    <span>{isReadingBack ? 'Verificando...' : 'Verificar Memoria (Read-Back)'}</span>
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {hwStatusMsg && (
+              <div className="mt-3 flex flex-col gap-1 text-xs font-mono font-bold">
+                <span className="text-emerald-400">{hwStatusMsg}</span>
+              </div>
+            )}
+
+            {readbackData && (
+              <div className="mt-3 p-3 rounded-lg border bg-emerald-500/10 border-emerald-500/40 text-emerald-300 text-xs font-mono">
+                <div className="flex items-center justify-between mb-1">
+                  <span className="font-bold flex items-center gap-1.5">
+                    <CheckCircle className="w-4 h-4 text-emerald-400" />
+                    Handshake Confirmado con Consola ERT/IP (Firmware v{readbackData.firmware})
+                  </span>
+                  <span className="opacity-70 text-[10px]">{readbackData.timestamp}</span>
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] opacity-90 mt-2">
+                  <div>Electrodos: <strong>N = {readbackData.activeElectrodesTotal}</strong></div>
+                  <div>Arreglo: <strong>{String(readbackData.arrayType || '').toUpperCase()}</strong></div>
+                  <div>Stacks: <strong>{readbackData.registers.minStacks}-{readbackData.registers.maxStacks} (err_thr &lt; {readbackData.registers.stackErrorThreshold}%)</strong></div>
+                  <div>Modo: <strong>{readbackData.registers.isIP ? `TDIP (${readbackData.registers.ipCycle}s)` : `DC (${readbackData.registers.measureTime}s)`}</strong></div>
+                </div>
+              </div>
+            )}
+          </div>
+        ) : (
+          <div
+            className={`mt-5 p-4 rounded-xl border flex flex-wrap items-center justify-between gap-3 ${
+              isSunlightMode ? 'bg-slate-50 border-black' : 'bg-[#08101a] border-[#16273e]'
+            }`}
+          >
+            <div className="text-xs font-mono">
+              <strong className="uppercase block">Secuencia enviada directamente en START_SEQUENCE (spec rev 1.2)</strong>
+              <span className="opacity-80">
+                DRATE {getMainsDrateCode(form.mainsHz === 60 ? 60 : 50)} ({form.mainsHz || 50} Hz) · a_mult=[{(form.activeMultipliers || [1, 2, 3]).join(', ')}] · stacks {form.minStacks ?? 2}–{form.maxStacks ?? 6} (err_thr &lt; {form.stackErrorThreshold ?? 2.0}%)
+              </span>
+              {hwStatusMsg && <span className="block text-emerald-600 dark:text-emerald-400 font-bold mt-1">{hwStatusMsg}</span>}
+            </div>
+            <button
+              type="button"
+              onClick={handleSaveTendidoOnly}
+              disabled={isSavingConfig || isLocked}
+              className={`min-h-[48px] px-4 py-2 rounded-xl text-sm font-bold border flex items-center gap-2 cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed ${
+                isSunlightMode
+                  ? 'bg-emerald-700 hover:bg-emerald-800 text-white border-black'
+                  : 'bg-emerald-600 hover:bg-emerald-500 text-white border-emerald-400'
               }`}
             >
-              <div>
-                <span className="text-[10px] font-bold uppercase tracking-wider text-emerald-400 block mb-1">
-                  Paso 1 · Registros de Hardware
-                </span>
-                <p className="text-[11px] opacity-80 leading-snug mb-3">
-                  Configura stacks mín/máx, umbral de error RMS, tiempos de integración, secuencia de relés y límite Tx (1–200 mA).
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={handleApplyHardware}
-                disabled={isApplyingHw || isLocked}
-                className={`w-full min-h-[48px] py-2.5 px-3 rounded-xl text-sm font-bold border transition-colors flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed ${
-                  isSunlightMode
-                    ? 'bg-emerald-100 hover:bg-emerald-200 border-black text-emerald-950'
-                    : 'bg-emerald-600/20 hover:bg-emerald-600/35 border-emerald-500/50 text-emerald-300'
-                }`}
-              >
-                <Sliders className={`w-4 h-4 ${isApplyingHw ? 'animate-spin' : ''}`} />
-                <span>{isApplyingHw ? 'Aplicando...' : 'Aplicar Parámetros de Hardware'}</span>
-              </button>
-            </div>
-
-            {/* Step 2: Read-back Verification */}
-            <div
-              className={`p-3 rounded-lg border flex flex-col justify-between ${
-                isSunlightMode ? 'bg-white border-slate-300' : 'bg-[#0b1422] border-[#1b2b41]'
-              }`}
-            >
-              <div>
-                <span className="text-[10px] font-bold uppercase tracking-wider text-amber-400 block mb-1">
-                  Paso 2 · Verificación Read-Back
-                </span>
-                <p className="text-[11px] opacity-80 leading-snug mb-3">
-                  Consulta de vuelta los registros del controlador para confirmar sincronización exacta antes del disparo.
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={handleReadback}
-                disabled={isReadingBack}
-                className={`w-full py-2 px-3 rounded-lg text-xs font-bold border transition-colors flex items-center justify-center gap-1.5 cursor-pointer ${
-                  isSunlightMode
-                    ? 'bg-amber-100 hover:bg-amber-200 border-black text-amber-950'
-                    : 'bg-amber-600/20 hover:bg-amber-600/35 border-amber-500/50 text-amber-300'
-                }`}
-              >
-                <RotateCw className={`w-3.5 h-3.5 ${isReadingBack ? 'animate-spin' : ''}`} />
-                <span>{isReadingBack ? 'Verificando...' : 'Verificar Memoria (Read-Back)'}</span>
-              </button>
-            </div>
+              <Save className="w-4 h-4" />
+              <span>{isSavingConfig ? 'Guardando...' : 'Guardar Tendido'}</span>
+            </button>
           </div>
-
-          {hwStatusMsg && (
-            <div className="mt-3 flex flex-col gap-1 text-xs font-mono font-bold">
-              <span className="text-emerald-400">{hwStatusMsg}</span>
-            </div>
-          )}
-
-          {/* Readback confirmed badge */}
-          {readbackData && (
-            <div className="mt-3 p-3 rounded-lg border bg-emerald-500/10 border-emerald-500/40 text-emerald-300 text-xs font-mono">
-              <div className="flex items-center justify-between mb-1">
-                <span className="font-bold flex items-center gap-1.5">
-                  <CheckCircle className="w-4 h-4 text-emerald-400" />
-                  Handshake Confirmado con Consola ERT/IP (Firmware v{readbackData.firmware})
-                </span>
-                <span className="opacity-70 text-[10px]">{readbackData.timestamp}</span>
-              </div>
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] opacity-90 mt-2">
-                <div>Electrodos: <strong>N = {readbackData.activeElectrodesTotal}</strong></div>
-                <div>Arreglo: <strong>{String(readbackData.arrayType || '').toUpperCase()}</strong></div>
-                <div>Stacks: <strong>{readbackData.registers.minStacks}-{readbackData.registers.maxStacks} (RMS &lt; {readbackData.registers.stackErrorThreshold}%)</strong></div>
-                <div>Modo: <strong>{readbackData.registers.isIP ? `TDIP (${readbackData.registers.ipCycle}s)` : `DC (${readbackData.registers.measureTime}s)`}</strong></div>
-              </div>
-            </div>
-          )}
-        </div>
+        )}
 
         {/* 6. Live Physical Pre-calculation Strip */}
         {previewSummary && (

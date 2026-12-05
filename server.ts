@@ -11,24 +11,40 @@ import {
   generateStandardFilename,
   getSequenceLevelsBreakdown,
   calculateSurveyDurationBreakdown,
+  computeDynamicContactThresholds,
+  estimateMinDeltaVMv,
+  isRemoteElectrode,
+  snapToMainsGridMs,
   QuadripolePoint,
   SequenceConfig,
 } from './src/utils/ert-math';
 import {
+  CalibrationResult,
   createDeviceDriver,
   DEFAULT_IP_WINDOWS_MS,
+  DriverCapabilities,
   getHardwareCapabilities,
   HW,
   HardwareErrorEvent,
   Reading,
   SimDriver,
-  snapTo20Ms,
   Status,
   clampCurrentMa,
   Esp32WsDriver,
   isSupportedElectrodeCount,
+  isDriverEnvExplicit,
   toProtocolArrayName,
 } from './src/hw/index';
+import {
+  buildSessionCookieHeader,
+  constantTimeEqualToken,
+  deriveSessionCookieValue,
+  extractBearerToken,
+  hasValidSessionCookie,
+  originMatchesHost,
+  sha256Digest,
+} from './src/hw/auth';
+import { isAllowedControllerHost } from './src/hw/esp32-ws-driver';
 import {
   JsonlDiskJournal,
   readingToQuadripolePoint,
@@ -40,8 +56,94 @@ const __dirname = path.dirname(__filename);
 
 const app = express();
 const PORT = process.env.PORT || 3000;
+const BIND_HOST = (process.env.ERT_BIND || (process.env.K_SERVICE ? '0.0.0.0' : '127.0.0.1')).trim();
+const EXPLICIT_API_TOKEN = (process.env.ERT_API_TOKEN || '').trim();
+
+if (!process.env.K_SERVICE && BIND_HOST !== '127.0.0.1' && BIND_HOST !== 'localhost' && !EXPLICIT_API_TOKEN) {
+  console.error(
+    `[ERT/IP Gateway] ERROR CRÍTICO DE SEGURIDAD: ERT_API_TOKEN es obligatorio al exponer ERT_BIND=${BIND_HOST} en red.`
+  );
+  process.exit(1);
+}
+
+const DRIVER_ENV_EXPLICIT = isDriverEnvExplicit();
+const API_TOKEN = EXPLICIT_API_TOKEN || crypto.randomBytes(32).toString('hex');
+const API_TOKEN_DIGEST = sha256Digest(API_TOKEN);
+const SESSION_COOKIE_VALUE = deriveSessionCookieValue(API_TOKEN_DIGEST);
+const SESSION_COOKIE_DIGEST = sha256Digest(SESSION_COOKIE_VALUE);
+
+function isAuthorizedBearer(req: Request): boolean {
+  const candidate = extractBearerToken(req.get('authorization'));
+  return constantTimeEqualToken(candidate, API_TOKEN_DIGEST);
+}
+
+function isAuthorizedCookie(req: Request): boolean {
+  return hasValidSessionCookie(req.headers.cookie, SESSION_COOKIE_DIGEST);
+}
+
+function isAuthorizedMutation(req: Request): boolean {
+  if (isAuthorizedBearer(req)) return true;
+  if (isAuthorizedCookie(req)) {
+    return originMatchesHost(req) && req.get('x-requested-with') === 'XMLHttpRequest';
+  }
+  return false;
+}
+
+function isAuthorizedRead(req: Request): boolean {
+  if (!EXPLICIT_API_TOKEN) return true;
+  return isAuthorizedCookie(req) || isAuthorizedBearer(req);
+}
 
 app.use(express.json({ limit: '2mb' }));
+
+app.post('/api/login', (req: Request, res: Response) => {
+  if ('token' in req.query) {
+    return res.status(400).json({
+      error_code: 'E_TOKEN_IN_URL',
+      error: 'Prohibido enviar token en la URL; envíelo únicamente en el cuerpo JSON de POST /api/login.',
+    });
+  }
+  if (!originMatchesHost(req)) {
+    return res.status(403).json({
+      error_code: 'E_ORIGIN_MISMATCH',
+      error: 'Origen inválido para autenticación.',
+    });
+  }
+  const rawToken = typeof req.body?.token === 'string' ? req.body.token.trim() : '';
+  if (!constantTimeEqualToken(rawToken, API_TOKEN_DIGEST)) {
+    return res.status(401).json({
+      error_code: 'E_AUTH_INVALID',
+      error: 'Token de acceso inválido.',
+    });
+  }
+  res.setHeader('Set-Cookie', buildSessionCookieHeader(req, SESSION_COOKIE_VALUE));
+  return res.json({ status: 'ok', authenticated: true });
+});
+
+app.post('/api/logout', (req: Request, res: Response) => {
+  if (!originMatchesHost(req)) {
+    return res.status(403).json({
+      error_code: 'E_ORIGIN_MISMATCH',
+      error: 'Origen inválido para cierre de sesión.',
+    });
+  }
+  res.setHeader('Set-Cookie', buildSessionCookieHeader(req, '', true));
+  return res.json({ status: 'ok', authenticated: false });
+});
+
+// Require Bearer token or CSRF-verified HttpOnly session cookie on all mutating /api/* routes
+app.use('/api', (req: Request, res: Response, next) => {
+  if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') {
+    return next();
+  }
+  if (!isAuthorizedMutation(req)) {
+    return res.status(401).json({
+      error_code: 'E_AUTH_REQUIRED',
+      error: 'Autenticación requerida (Bearer o sesión HttpOnly iniciada vía POST /api/login).',
+    });
+  }
+  next();
+});
 
 export type InstrumentRunState = 'IDLE' | 'RUNNING' | 'PAUSED' | 'COMPLETED' | 'OFFLINE_BUFFERING';
 
@@ -67,12 +169,20 @@ interface InstrumentState {
   tap?: number;
   armed?: boolean;
   estop?: boolean;
+  localConfirmed?: boolean;
   sdOk?: boolean;
+  sdFreeMb?: number;
   spMv?: number;
   host?: string;
+  lastCalibration?: CalibrationResult;
 }
 
 const driver = createDeviceDriver();
+if (!DRIVER_ENV_EXPLICIT) {
+  console.warn(
+    `[ERT/IP Gateway] ADVERTENCIA: ERT_DRIVER no está definido -> iniciando en modo SIMULADOR (datos sintéticos). En campo defina ERT_DRIVER=esp32.`
+  );
+}
 const diskJournal = new JsonlDiskJournal();
 
 const instrument: InstrumentState = {
@@ -84,7 +194,7 @@ const instrument: InstrumentState = {
   rssiDbm: -58,
   ssid: 'ERT-Controller',
   ip: process.env.ERT_ESP32_HOST || '192.168.4.1',
-  firmware: '1.0',
+  firmware: driver.isSimulator ? '1.2-sim' : '1.1',
   transmitterPowerW: 84,
   maxVoltageVp: HW.VBUS_MAX_V,
   inputImpedanceMohm: 150,
@@ -96,7 +206,9 @@ const instrument: InstrumentState = {
   tap: 1,
   armed: false,
   estop: false,
+  localConfirmed: false,
   sdOk: true,
+  sdFreeMb: driver.isSimulator ? 982.4 : undefined,
   spMv: 0,
   host: driver.isSimulator ? '127.0.0.1 (SimDriver)' : `${process.env.ERT_ESP32_HOST || 'ert-controller.local'}:81`,
 };
@@ -114,6 +226,7 @@ let surveyConfig: SequenceConfig & { jobName: string } = {
   ipCycle: 2,
   tHalfMs: 2000,
   ipWindows: [...DEFAULT_IP_WINDOWS_MS],
+  mainsHz: 50,
   stackCycles: 4,
   minStacks: 2,
   maxStacks: 6,
@@ -151,13 +264,22 @@ function normalizeSurveyConfigPatch(
   const nMaxRaw = Number(incoming.nMax ?? base.nMax ?? 8);
   const nMax = Number.isFinite(nMaxRaw) ? Math.max(nMin, Math.min(10, Math.round(nMaxRaw))) : Math.max(nMin, 8);
 
+  const mainsHz: 50 | 60 =
+    incoming.mainsHz === 60 || Number(incoming.mainsHz) === 60
+      ? 60
+      : incoming.mainsHz === 50 || Number(incoming.mainsHz) === 50
+      ? 50
+      : base.mainsHz === 60
+      ? 60
+      : 50;
+
   const rawTHalf =
     incoming.tHalfMs !== undefined
       ? Number(incoming.tHalfMs)
       : incoming.ipCycle !== undefined
       ? Number(incoming.ipCycle) * 1000
       : base.tHalfMs ?? (base.ipCycle ?? 2.0) * 1000;
-  const tHalfMs = snapTo20Ms(rawTHalf);
+  const tHalfMs = snapToMainsGridMs(rawTHalf, mainsHz);
   const ipCycle = Number((tHalfMs / 1000).toFixed(2));
 
   const ipWindows = Array.isArray(incoming.ipWindows)
@@ -182,6 +304,7 @@ function normalizeSurveyConfigPatch(
       nMin,
       nMax,
       maxCurrent: clampedCurrent,
+      mainsHz,
       tHalfMs,
       ipCycle,
       ipWindows: ipWindows.length > 0 ? ipWindows : [...DEFAULT_IP_WINDOWS_MS],
@@ -218,6 +341,10 @@ const surveySession: SurveySession = {
 export interface FileMetadata {
   serialNumber: string;
   firmware: string;
+  driver: string;
+  sid?: number;
+  mainsHz?: 50 | 60;
+  lastCalibration?: CalibrationResult;
   maxCurrentMa: number;
   maxVoltageVp: number;
   transmitterPowerW: number;
@@ -331,7 +458,8 @@ function createZipBuffer(entries: { name: string; content: Buffer | string }[]):
 
 const defaultMeta1: FileMetadata = {
   serialNumber: 'ERT-CTRL-0104',
-  firmware: 'v1.0 (RX 1CH V+I)',
+  firmware: instrument.firmware,
+  driver: driver.isSimulator ? 'sim' : (driver.driverName || 'Esp32WsDriver'),
   maxCurrentMa: HW.I_MAX_MA,
   maxVoltageVp: HW.VBUS_MAX_V,
   transmitterPowerW: 84,
@@ -351,6 +479,10 @@ const storedFiles: Map<string, StoredFile> = new Map();
 function hydrateFilesFromDisk() {
   const diskFiles = diskJournal.listDiskFiles();
   for (const df of diskFiles) {
+    const hdrDriver = typeof df.parsed.header?.driver === 'string' ? df.parsed.header.driver : defaultMeta1.driver;
+    const hdrSid = typeof df.parsed.header?.sid === 'number' ? df.parsed.header.sid : undefined;
+    const hdrFw = typeof df.parsed.header?.fw_version === 'string' ? df.parsed.header.fw_version : defaultMeta1.firmware;
+    const hdrMains = df.parsed.header?.mains_hz === 60 ? 60 : 50;
     storedFiles.set(df.filename, {
       name: df.filename,
       baseName: df.baseName,
@@ -362,6 +494,10 @@ function hydrateFilesFromDisk() {
       dataPoints: df.parsed.points,
       metadata: {
         ...defaultMeta1,
+        driver: hdrDriver,
+        sid: hdrSid,
+        firmware: hdrFw,
+        mainsHz: hdrMains,
         hashSha256: df.hashSha256,
         isIP: Boolean(df.parsed.configPatch.isIP ?? surveyConfig.isIP),
         ipCycleSec: Number(df.parsed.configPatch.ipCycle ?? surveyConfig.ipCycle ?? 2.0),
@@ -373,7 +509,7 @@ function hydrateFilesFromDisk() {
 
 hydrateFilesFromDisk();
 
-const SD_TOTAL_MB = 1024; // 1 GB microSD budget
+const SD_TOTAL_MB = 1024; // 1 GB microSD budget reference
 
 function getStorageMetrics() {
   let usedBytes = 0;
@@ -385,51 +521,93 @@ function getStorageMetrics() {
     usedBytes += Buffer.byteLength(formatJSONL(surveyConfig.jobName, activeSlice, surveyConfig), 'utf8');
   }
   const usedMb = Number((usedBytes / (1024 * 1024)).toFixed(2));
-  const freeMb = Number(Math.max(0, SD_TOTAL_MB - usedMb).toFixed(2));
-  const freePct = Number(((freeMb / SD_TOTAL_MB) * 100).toFixed(1));
+  const gatewayFreeMb = diskJournal.getDiskFreeMb();
+  const deviceSdFreeMb = typeof instrument.sdFreeMb === 'number' ? instrument.sdFreeMb : null;
+  const effectiveFreeMb = deviceSdFreeMb ?? gatewayFreeMb ?? Number(Math.max(0, SD_TOTAL_MB - usedMb).toFixed(2));
+  const freePct = Number(((Math.min(SD_TOTAL_MB, effectiveFreeMb) / SD_TOTAL_MB) * 100).toFixed(1));
   return {
     totalMb: SD_TOTAL_MB,
     usedMb,
-    freeMb,
+    freeMb: effectiveFreeMb,
     freePct,
     filesCount: storedFiles.size,
+    gatewayFreeMb,
+    deviceSdFreeMb,
   };
 }
 
-function buildContactSummary(cr: number[]) {
+function buildContactSummary(
+  cr: number[],
+  vbusV = instrument.vbusV || 420,
+  iSetMa = surveyConfig.maxCurrent || 200,
+  skipped: number[] = []
+) {
   if (!cr || cr.length === 0) return null;
-  const sorted = [...cr].sort((a, b) => a - b);
-  const medianKohm = sorted[Math.floor(sorted.length / 2)] || 1.2;
-  const maxKohm = sorted[sorted.length - 1] || 2.4;
+  const dyn = computeDynamicContactThresholds(vbusV > 0 ? vbusV : 420, iSetMa);
+  const perElecOk = Number((dyn.okKohm / 2).toFixed(2));
+  const perElecAcceptable = Number((dyn.acceptableKohm / 2).toFixed(2));
+
   const badElectrodes = cr
     .map((val, idx) => ({ electrode: idx + 1, resistanceKohm: val }))
-    .filter((e) => e.resistanceKohm > 5.0);
-  const under1_8k = cr.filter((v) => v < 1.8).length;
-  const between1_8and5k = cr.filter((v) => v >= 1.8 && v <= 5.0).length;
-  const over5k = badElectrodes.length;
+    .filter((e) => !skipped.includes(e.electrode) && e.resistanceKohm > perElecAcceptable);
+
+  const adjacentLoops: { c1: number; c2: number; loopKohm: number }[] = [];
+  for (let i = 0; i < cr.length - 1; i++) {
+    const c1 = i + 1;
+    const c2 = i + 2;
+    if (skipped.includes(c1) || skipped.includes(c2)) continue;
+    adjacentLoops.push({
+      c1,
+      c2,
+      loopKohm: Number((cr[i] + cr[i + 1]).toFixed(2)),
+    });
+  }
+
+  const badLoops = adjacentLoops.filter((l) => l.loopKohm > dyn.acceptableKohm);
+  const sortedLoops = [...adjacentLoops].map((l) => l.loopKohm).sort((a, b) => a - b);
+  const sortedElec = [...cr].sort((a, b) => a - b);
+  const medianKohm = sortedElec[Math.floor(sortedElec.length / 2)] || 0;
+  const maxKohm = sortedElec[sortedElec.length - 1] || 0;
+  const medianLoopKohm =
+    sortedLoops.length > 0 ? sortedLoops[Math.floor(sortedLoops.length / 2)] : Number((medianKohm * 2).toFixed(2));
+  const worstLoopKohm =
+    sortedLoops.length > 0 ? sortedLoops[sortedLoops.length - 1] : Number((maxKohm * 2).toFixed(2));
+
+  const optimalCount = cr.filter((v) => v <= perElecOk).length;
+  const acceptableCount = cr.filter((v) => v > perElecOk && v <= perElecAcceptable).length;
+  const criticalCount = badElectrodes.length;
+  const maxCurrentEstimMa =
+    worstLoopKohm > 0 ? Math.min(HW.I_MAX_MA, Math.max(1, Math.round(dyn.effectiveVbusV / worstLoopKohm))) : dyn.iSetMa;
+
   return {
     totalElectrodes: cr.length,
     medianKohm,
     maxKohm,
-    under1_8k,
-    between1_8and5k,
-    over5k,
-    criticalCount: over5k,
-    optimalCount: under1_8k,
-    acceptableCount: between1_8and5k,
-    under2k: under1_8k,
-    between2and5k: between1_8and5k,
-    between5and10k: cr.filter((v) => v > 5.0 && v <= 10.0).length,
-    over10k: cr.filter((v) => v > 10.0).length,
+    medianLoopKohm,
+    worstLoopKohm,
+    effectiveVbusV: dyn.effectiveVbusV,
+    iSetMa: dyn.iSetMa,
+    rMaxKohm: dyn.rMaxKohm,
+    okKohm: dyn.okKohm,
+    acceptableKohm: dyn.acceptableKohm,
+    loopLimitKohm: dyn.acceptableKohm,
+    perElecOkKohm: perElecOk,
+    perElecAcceptableKohm: perElecAcceptable,
+    optimalCount,
+    acceptableCount,
+    criticalCount,
     badElectrodes,
+    badLoops,
+    maxCurrentEstimMa,
     values: cr,
   };
 }
 
 const sseClients: Response[] = [];
 
-function broadcastSSE(event: string, data: unknown) {
-  const payload = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+function broadcastSSE(event: string, data: unknown, eventId?: string) {
+  const idLine = eventId ? `id: ${eventId}\n` : '';
+  const payload = `${idLine}event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
   sseClients.forEach((client) => {
     try {
       client.write(payload);
@@ -444,6 +622,20 @@ function computeProgress(): number {
   return Math.min(100, Math.round((surveySession.currentIndex / surveySession.points.length) * 100));
 }
 
+function buildSurveyBaseName(now: Date): string {
+  const generated = generateStandardFilename({
+    project: surveyConfig.jobName,
+    line: 'L01',
+    arrayType: surveyConfig.arrayType,
+    spacing: surveyConfig.spacing,
+    date: now,
+  });
+  if (driver.isSimulator && !generated.startsWith('SIM-')) {
+    return `SIM-${generated}`;
+  }
+  return generated;
+}
+
 function finalizeSurveyToDisk(count: number, eventName: 'survey_completed' | 'survey_stopped') {
   surveySession.isRunning = false;
   surveySession.completedAt = Date.now();
@@ -456,20 +648,19 @@ function finalizeSurveyToDisk(count: number, eventName: 'survey_completed' | 'su
   const now = new Date();
   const isoString = now.toISOString();
   const activeFilename = diskJournal.getActiveFilename();
-  const baseName = activeFilename
-    ? activeFilename.replace(/\.jsonl$/i, '')
-    : generateStandardFilename({
-        project: surveyConfig.jobName,
-        line: 'L01',
-        arrayType: surveyConfig.arrayType,
-        spacing: surveyConfig.spacing,
-        date: now,
-      });
+  const baseName = activeFilename ? activeFilename.replace(/\.jsonl$/i, '') : buildSurveyBaseName(now);
   const filename = `${baseName}.jsonl`;
   const pointsSlice = surveySession.points.slice(0, count);
+  const activeDriverTag = driver.isSimulator ? 'sim' : (driver.driverName || 'Esp32WsDriver');
+  const mainsHz: 50 | 60 = surveyConfig.mainsHz === 60 ? 60 : 50;
 
   if (count > 0) {
-    const written = diskJournal.writeFullJsonl(filename, baseName, pointsSlice, surveyConfig);
+    const written = diskJournal.writeFullJsonl(filename, baseName, pointsSlice, surveyConfig, {
+      driver: activeDriverTag,
+      sid: surveySession.sid,
+      fwVersion: instrument.firmware,
+      mainsHz,
+    });
     storedFiles.set(filename, {
       name: filename,
       baseName,
@@ -481,6 +672,11 @@ function finalizeSurveyToDisk(count: number, eventName: 'survey_completed' | 'su
       dataPoints: [...pointsSlice],
       metadata: {
         ...defaultMeta1,
+        driver: activeDriverTag,
+        sid: surveySession.sid,
+        firmware: instrument.firmware,
+        mainsHz,
+        lastCalibration: instrument.lastCalibration,
         hashSha256: written.hashSha256,
         isIP: Boolean(surveyConfig.isIP),
         ipCycleSec: surveyConfig.ipCycle ?? 2.0,
@@ -508,6 +704,7 @@ function finalizeSurveyToDisk(count: number, eventName: 'survey_completed' | 'su
     filename,
     baseName,
     jobName: surveyConfig.jobName,
+    driver: activeDriverTag,
     avgErr,
   };
 
@@ -541,25 +738,29 @@ driver.on('reading', (raw) => {
   surveySession.currentIndex = Math.max(surveySession.currentIndex, reading.seq);
   surveySession.lastBatch = [point];
   surveySession.activeElectrodes = {
-    tx: [point.p[0], point.p[1]].filter((e) => e > 0),
-    rx: [point.p[2], point.p[3]].filter((e) => e > 0),
+    tx: [point.p[0], point.p[1]].filter((e): e is number => typeof e === 'number' && e > 0),
+    rx: [point.p[2], point.p[3]].filter((e): e is number => typeof e === 'number' && e > 0),
   };
   instrument.progress = computeProgress();
 
-  broadcastSSE('shot_update', {
-    sid: reading.sid,
-    seq: reading.seq,
-    replay: Boolean(reading.replay),
-    lastSeq: diskJournal.getLastSeq(),
-    currentIndex: surveySession.currentIndex,
-    totalPoints: surveySession.points.length,
-    batch: [point],
-    activeElectrodes: surveySession.activeElectrodes,
-    state: instrument.state,
-    progress: instrument.progress,
-    batteryPct: Math.round(instrument.batteryPct),
-    rssiDbm: instrument.rssiDbm,
-  });
+  broadcastSSE(
+    'shot_update',
+    {
+      sid: reading.sid,
+      seq: reading.seq,
+      replay: Boolean(reading.replay),
+      lastSeq: diskJournal.getLastSeq(),
+      currentIndex: surveySession.currentIndex,
+      totalPoints: surveySession.points.length,
+      batch: [point],
+      activeElectrodes: surveySession.activeElectrodes,
+      state: instrument.state,
+      progress: instrument.progress,
+      batteryPct: Math.round(instrument.batteryPct),
+      rssiDbm: instrument.rssiDbm,
+    },
+    `${reading.sid}:${reading.seq}`
+  );
 });
 
 driver.on('status', (raw) => {
@@ -581,14 +782,23 @@ driver.on('status', (raw) => {
   if (typeof st.tap === 'number') instrument.tap = st.tap;
   if (typeof st.armed === 'boolean') instrument.armed = st.armed;
   if (typeof st.estop === 'boolean') instrument.estop = st.estop;
+  if (typeof st.local_confirmed === 'boolean') instrument.localConfirmed = st.local_confirmed;
   if (typeof st.sd_ok === 'boolean') instrument.sdOk = st.sd_ok;
+  if (typeof st.sd_free_mb === 'number') instrument.sdFreeMb = st.sd_free_mb;
   if (typeof st.temp_c === 'number') instrument.temperatureC = st.temp_c;
   if (typeof st.sp_mv === 'number') instrument.spMv = st.sp_mv;
+  if (typeof st.fw_version === 'string') instrument.firmware = st.fw_version;
   if (typeof st.host === 'string') instrument.host = st.host;
+  if (st.last_calibration) instrument.lastCalibration = st.last_calibration;
 
   if (Array.isArray(st.contact_kohm_list) && st.contact_kohm_list.length > 0) {
     instrument.contactResistance = [...st.contact_kohm_list];
-    const summary = buildContactSummary(instrument.contactResistance);
+    const summary = buildContactSummary(
+      instrument.contactResistance,
+      instrument.vbusV || 420,
+      surveyConfig.maxCurrent || 200,
+      skippedElectrodes
+    );
     if (summary) {
       broadcastSSE('contact_test_results', summary);
     }
@@ -605,10 +815,14 @@ driver.on('status', (raw) => {
     tap: instrument.tap,
     armed: instrument.armed,
     estop: instrument.estop,
+    localConfirmed: instrument.localConfirmed,
     sdOk: instrument.sdOk,
+    sdFreeMb: instrument.sdFreeMb,
     temperatureC: instrument.temperatureC,
     spMv: instrument.spMv,
+    firmware: instrument.firmware,
     host: instrument.host,
+    lastCalibration: instrument.lastCalibration,
   });
 });
 
@@ -632,14 +846,17 @@ driver.on('error', async (err) => {
     instrument.state = 'IDLE';
     instrument.vbusV = 0;
     await driver.stop().catch(() => {});
-  } else if (errObj.code === 'E_NOT_ARMED') {
+  } else if (errObj.code === 'E_ESTOP') {
     surveySession.isRunning = false;
+    surveySession.activeElectrodes = { tx: [], rx: [] };
+    instrument.estop = true;
     instrument.armed = false;
+    instrument.localConfirmed = false;
     instrument.state = 'IDLE';
     instrument.vbusV = 0;
-  } else if (errObj.code === 'E_ADC_DRDY') {
+  } else if (errObj.code === 'E_NOT_ARMED' || errObj.code === 'E_LOCAL_CONFIRM' || errObj.code === 'E_ADC_DRDY') {
     surveySession.isRunning = false;
-    instrument.armed = false;
+    if (errObj.code === 'E_NOT_ARMED') instrument.armed = false;
     instrument.state = 'IDLE';
     instrument.vbusV = 0;
   } else if (errObj.code === 'E_LINK') {
@@ -665,15 +882,49 @@ if (!driver.isSimulator) {
   });
 }
 
+function requireCapability(cap: keyof DriverCapabilities, res: Response, detail?: string): boolean {
+  if (!driver.capabilities[cap]) {
+    res.status(501).json({
+      error_code: 'E_UNSUPPORTED',
+      error: detail || `Operación '${cap}' no soportada por el driver ${driver.driverName || 'actual'}.`,
+    });
+    return false;
+  }
+  return true;
+}
+
 // -------------------------------------------------------------
 // REST ROUTES (Same-Origin Browser <-> Node Gateway)
 // -------------------------------------------------------------
+app.get('/api/auth/session', (req: Request, res: Response) => {
+  const authenticated = isAuthorizedCookie(req);
+  if (EXPLICIT_API_TOKEN) {
+    return res.json({ status: 'ok', authenticated, tokenRequired: !authenticated });
+  }
+  if (authenticated) {
+    return res.json({ status: 'ok', authenticated: true, tokenRequired: false });
+  }
+  const fetchSite = (req.get('sec-fetch-site') || '').toLowerCase();
+  if (fetchSite === 'cross-site') {
+    return res.json({ status: 'ok', authenticated: false, tokenRequired: true });
+  }
+  return res.json({
+    status: 'ok',
+    authenticated: false,
+    tokenRequired: false,
+    sessionToken: API_TOKEN,
+  });
+});
+
 function sendHardwareConfig(_req: Request, res: Response) {
   res.json({
     status: 'ok',
     capabilities: getHardwareCapabilities(),
+    driverCapabilities: driver.capabilities,
     config: surveyConfig,
     simulator: Boolean(driver.isSimulator),
+    experimental: Boolean(driver.experimental),
+    driverEnvConfigured: DRIVER_ENV_EXPLICIT,
     driver: driver.driverName || 'SimDriver',
   });
 }
@@ -682,14 +933,22 @@ app.get('/config', sendHardwareConfig);
 app.get('/api/config', sendHardwareConfig);
 
 app.get('/api/instrument/status', (_req: Request, res: Response) => {
-  const contactSummary = buildContactSummary(instrument.contactResistance);
+  const contactSummary = buildContactSummary(
+    instrument.contactResistance,
+    instrument.vbusV || 420,
+    surveyConfig.maxCurrent || 200,
+    skippedElectrodes
+  );
   const progress = computeProgress();
   instrument.progress = progress;
 
   res.json({
     status: 'ok',
     simulator: Boolean(driver.isSimulator),
+    experimental: Boolean(driver.experimental),
+    driverEnvConfigured: DRIVER_ENV_EXPLICIT,
     driver: driver.driverName || 'SimDriver',
+    driverCapabilities: driver.capabilities,
     state: instrument.state,
     progress,
     battery_pct: Math.round(instrument.batteryPct),
@@ -705,6 +964,8 @@ app.get('/api/instrument/status', (_req: Request, res: Response) => {
     instrument: {
       ...instrument,
       simulator: Boolean(driver.isSimulator),
+      experimental: Boolean(driver.experimental),
+      driverEnvConfigured: DRIVER_ENV_EXPLICIT,
       driver: driver.driverName || 'SimDriver',
       progress,
       batteryPct: Math.round(instrument.batteryPct),
@@ -720,14 +981,23 @@ app.post('/api/instrument/connect', async (req: Request, res: Response) => {
     await driver.disconnect?.();
     instrument.connected = false;
     instrument.connecting = false;
-    broadcastSSE('instrument_state', { connected: false });
+    broadcastSSE('instrument_state', { connected: false, connecting: false });
     return res.json({ status: 'ok', connected: false });
+  }
+
+  if (instrument.connecting || (surveySession.isRunning && typeof host === 'string' && host.trim() && host.trim() !== instrument.ip)) {
+    return res.status(409).json({
+      error_code: 'E_CONTROLLER_BUSY',
+      error: 'Ya existe una conexión o adquisición activa sobre un único controlador.',
+    });
   }
 
   if (typeof host === 'string' && host.trim()) {
     const cleanHost = host.trim();
-    if (!/^[a-zA-Z0-9.-]{1,128}$/.test(cleanHost)) {
-      return res.status(400).json({ error: 'IP o host inválido.' });
+    if (!isAllowedControllerHost(cleanHost)) {
+      return res.status(400).json({
+        error: 'Host inválido: solo se permite IP privada RFC1918, link-local (no metadata) o mDNS .local.',
+      });
     }
     instrument.ip = cleanHost;
     instrument.host = `${cleanHost}:81`;
@@ -736,6 +1006,7 @@ app.post('/api/instrument/connect', async (req: Request, res: Response) => {
     }
   }
 
+  instrument.connecting = true;
   try {
     await driver.connect();
     instrument.connected = true;
@@ -746,6 +1017,7 @@ app.post('/api/instrument/connect', async (req: Request, res: Response) => {
     broadcastSSE('instrument_state', { connected: true, connecting: false, state: instrument.state, host: instrument.host });
     res.json({ status: 'ok', connected: true, host: instrument.host, driver: driver.driverName, state: instrument.state });
   } catch (err) {
+    instrument.connecting = false;
     res.status(502).json({
       error: err instanceof Error ? err.message : 'No se pudo conectar al controlador ERT.',
       connected: false,
@@ -757,9 +1029,15 @@ app.post('/api/instrument/contact-test', async (_req: Request, res: Response) =>
   try {
     if (driver instanceof SimDriver) {
       driver.setElectrodesCount(surveyConfig.electrodes || 48);
+      driver.setConfiguredCurrentMa(surveyConfig.maxCurrent || 200);
     }
     await driver.electrodeTest();
-    const summary = buildContactSummary(instrument.contactResistance);
+    const summary = buildContactSummary(
+      instrument.contactResistance,
+      instrument.vbusV || 420,
+      surveyConfig.maxCurrent || 200,
+      skippedElectrodes
+    );
     res.json({ status: 'ok', summary, pending: !summary });
   } catch (err) {
     res.status(502).json({ error: err instanceof Error ? err.message : 'Error ejecutando prueba de contacto.' });
@@ -767,35 +1045,51 @@ app.post('/api/instrument/contact-test', async (_req: Request, res: Response) =>
 });
 
 app.post('/api/instrument/contact-test/retest', (req: Request, res: Response) => {
+  if (!requireCapability('fixCritical', res, 'Re-evaluación selectiva disponible únicamente en SimDriver.')) return;
   const targetElectrodes: number[] = req.body?.electrodes || [];
   if (targetElectrodes.length === 0) {
     return res.status(400).json({ error: 'No se especificaron electrodos para re-evaluación.' });
   }
 
   if (!(driver instanceof SimDriver)) {
-    return res.status(400).json({
-      error: 'Re-evaluación selectiva simulada no disponible en hardware real; ejecute QC Picas completo.',
+    return res.status(501).json({
+      error_code: 'E_UNSUPPORTED',
+      error: 'Re-evaluación selectiva no soportada en hardware real; ejecute ELECTRODE_TEST completo.',
     });
   }
 
+  driver.setConfiguredCurrentMa(surveyConfig.maxCurrent || 200);
   const cr = driver.retestElectrodes(targetElectrodes);
-  const summary = buildContactSummary(cr);
+  const summary = buildContactSummary(
+    cr,
+    instrument.vbusV || 420,
+    surveyConfig.maxCurrent || 200,
+    skippedElectrodes
+  );
   res.json({ status: 'ok', summary, retestedCount: targetElectrodes.length });
 });
 
 app.post('/api/instrument/contact-test/fix-critical', (_req: Request, res: Response) => {
+  if (!requireCapability('fixCritical', res, 'Acondicionamiento simulado no disponible en hardware real.')) return;
   if (!(driver instanceof SimDriver)) {
-    return res.status(400).json({
-      error: 'Acondicionamiento simulado no disponible en hardware real; humecte físicamente las picas y reintente QC Picas.',
+    return res.status(501).json({
+      error_code: 'E_UNSUPPORTED',
+      error: 'Acondicionamiento simulado no soportado en hardware real.',
     });
   }
 
-  const { values, fixed } = driver.fixCriticalElectrodes();
-  const summary = buildContactSummary(values);
+  const { values, fixed } = driver.fixCriticalElectrodes(surveyConfig.maxCurrent || 200);
+  const summary = buildContactSummary(
+    values,
+    instrument.vbusV || 420,
+    surveyConfig.maxCurrent || 200,
+    skippedElectrodes
+  );
   res.json({ status: 'ok', summary, fixedCount: fixed.length, fixedElectrodes: fixed });
 });
 
 app.post('/api/instrument/ip-test', (_req: Request, res: Response) => {
+  if (!requireCapability('ipTest', res, 'Prueba IP directa de laboratorio disponible solo en SimDriver.')) return;
   const ipWindows = [
     { window: 'M1', tStartMs: 100, tEndMs: 200, widthMs: 100, chargeabilityMvV: 24.2 },
     { window: 'M2', tStartMs: 200, tEndMs: 400, widthMs: 200, chargeabilityMvV: 16.8 },
@@ -813,15 +1107,16 @@ app.post('/api/instrument/ip-test', (_req: Request, res: Response) => {
 
   res.json({
     status: 'ok',
-    message: 'Prueba IP: 6 ventanas TDIP (M1 a M6) verificadas con 100% de ciclos válidos',
+    message: 'Prueba IP simulada: 6 ventanas TDIP (M1 a M6) verificadas',
     windows: ipWindows,
     totalChargeabilityMvV: totalChargeability,
-    stackCycles: '4 de 4 válidos (100% coherencia Cole-Cole)',
+    stackCycles: '4 de 4 válidos (simulación)',
     timestamp: new Date().toLocaleTimeString(),
   });
 });
 
 app.post('/api/instrument/sp-test', (_req: Request, res: Response) => {
+  if (!requireCapability('spTest', res, 'Prueba SP aislada disponible solo en SimDriver; en campo se mide por canal RX.')) return;
   const u1 = Math.max(1e-6, Math.random());
   const u2 = Math.random();
   const gauss = Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2);
@@ -829,13 +1124,88 @@ app.post('/api/instrument/sp-test', (_req: Request, res: Response) => {
 
   res.json({
     status: 'ok',
-    message: 'Auto-potencial (SP) medido en canal único RX (1×V + 1×I)',
+    message: 'Auto-potencial (SP) simulado en canal único RX (1×V + 1×I)',
     channels: [{ channel: 1, potentialMv }],
     driftRateMvPerMin: '+1.4 mV/min (Deriva galvánica de electrodo)',
     backgroundNoiseMv: 2.1,
     warning:
       'Aviso: El uso de picas de acero inoxidable introduce polarización galvánica de contacto y deriva temporal significativa. Para medición confiable de SP en geofísica se requiere el uso de electrodos no polarizables de cobre/sulfato de cobre (Cu/CuSO4) o plomo/cloruro de plomo (Pb/PbCl2).',
     timestamp: new Date().toLocaleTimeString(),
+  });
+});
+
+// Spec rev 1.2 hardware control routes
+app.post('/api/instrument/gain', async (req: Request, res: Response) => {
+  if (!requireCapability('setGain', res)) return;
+  const gain = Number(req.body?.gain);
+  if (![1, 2, 4, 8, 16].includes(gain)) {
+    return res.status(400).json({ error: 'Ganancia PGA inválida; valores permitidos: 1, 2, 4, 8, 16.' });
+  }
+  try {
+    await driver.setGain?.(gain);
+    res.json({ status: 'ok', gain });
+  } catch (err) {
+    res.status(502).json({ error: err instanceof Error ? err.message : 'Error configurando ganancia RX.' });
+  }
+});
+
+app.post('/api/instrument/calibrate', async (req: Request, res: Response) => {
+  if (!requireCapability('calibrate', res)) return;
+  const resistorOhm = Number(req.body?.resistorOhm ?? 100);
+  if (!Number.isFinite(resistorOhm) || resistorOhm <= 0) {
+    return res.status(400).json({ error: 'Resistencia patrón inválida.' });
+  }
+  try {
+    const result = await driver.calibrate?.(resistorOhm);
+    if (result) {
+      instrument.lastCalibration = result;
+      broadcastSSE('instrument_state', { lastCalibration: result });
+    }
+    res.json({ status: 'ok', calibration: result });
+  } catch (err) {
+    res.status(502).json({ error: err instanceof Error ? err.message : 'Error ejecutando calibración de patrón.' });
+  }
+});
+
+app.post('/api/instrument/time', async (req: Request, res: Response) => {
+  if (!requireCapability('setTime', res)) return;
+  const utcMs = Number(req.body?.utcMs ?? Date.now());
+  if (!Number.isFinite(utcMs) || utcMs <= 0) {
+    return res.status(400).json({ error: 'Marca de tiempo utcMs inválida.' });
+  }
+  try {
+    await driver.setTime?.(utcMs);
+    res.json({ status: 'ok', utcMs });
+  } catch (err) {
+    res.status(502).json({ error: err instanceof Error ? err.message : 'Error sincronizando reloj UTC del equipo.' });
+  }
+});
+
+app.post('/api/instrument/sim-physical', (req: Request, res: Response) => {
+  if (!requireCapability('simPhysicalPanel', res, 'Panel físico simulado disponible únicamente en SimDriver.')) return;
+  if (!(driver instanceof SimDriver)) {
+    return res.status(501).json({
+      error_code: 'E_UNSUPPORTED',
+      error: 'El hardware real reporta armed/estop/local_confirmed directamente.',
+    });
+  }
+  const { armed, estop, localConfirmed } = req.body || {};
+  if (typeof estop === 'boolean') {
+    driver.setPhysicalEstop(estop);
+  }
+  if (typeof armed === 'boolean') {
+    driver.setPhysicalArmed(armed);
+  }
+  if (typeof localConfirmed === 'boolean') {
+    driver.setLocalConfirmed(localConfirmed);
+  }
+  const st = driver.getStatus();
+  res.json({
+    status: 'ok',
+    armed: Boolean(st.armed),
+    estop: Boolean(st.estop),
+    localConfirmed: Boolean(st.local_confirmed),
+    vbusV: st.vbus_v ?? 0,
   });
 });
 
@@ -856,7 +1226,9 @@ app.post('/api/instrument/skip-electrode', (req: Request, res: Response) => {
   }
 
   const fullSeq = generateSequence(surveyConfig);
-  const filteredSeq = fullSeq.filter((pt) => !pt.p.some((pEl) => skippedElectrodes.includes(pEl)));
+  const filteredSeq = fullSeq.filter(
+    (pt) => !pt.p.some((pEl) => typeof pEl === 'number' && skippedElectrodes.includes(pEl))
+  );
 
   surveySession.points = filteredSeq;
   if (surveySession.currentIndex > filteredSeq.length) {
@@ -888,24 +1260,23 @@ app.post('/api/instrument/emergency-stop', async (_req: Request, res: Response) 
   await driver.emergencyStop?.();
   instrument.state = 'IDLE';
   instrument.armed = false;
-  instrument.estop = true;
   instrument.vbusV = 0;
 
   broadcastSSE('emergency_stop', {
     timestamp: new Date().toISOString(),
     voltageVp: 0,
     currentMa: 0,
-    estop: true,
-    message: 'PARADA DE EMERGENCIA ACTIVADA: Transmisor desarmado inmediatamente a 0 V.',
+    estop: Boolean(instrument.estop),
+    message: 'ABORTAR (sw): Parada enviada por software a 0 V. El corte eléctrico definitivo recae en el pulsador físico E-STOP.',
   });
 
   res.json({
     status: 'ok',
-    action: 'emergency_stop',
+    action: 'emergency_stop_sw',
     transmitterVoltageVp: 0,
     isRunning: false,
-    estop: true,
-    message: 'PARADA DE EMERGENCIA ACTIVADA. Transmisor desarmado a 0 V.',
+    estop: Boolean(instrument.estop),
+    message: 'ABORTADO (sw). Comando de parada enviado a 0 V.',
   });
 });
 
@@ -929,28 +1300,60 @@ app.post('/api/instrument/storm-alert', async (_req: Request, res: Response) => 
   });
 });
 
-app.get('/api/instrument/preflight-check', (_req: Request, res: Response) => {
+app.get('/api/instrument/preflight-check', (req: Request, res: Response) => {
   const cr = instrument.contactResistance || [];
-  const badElectrodes = cr
-    .map((val, idx) => ({ electrode: idx + 1, resistanceKohm: val }))
-    .filter((e) => e.resistanceKohm > 5.0 && !skippedElectrodes.includes(e.electrode));
+  const iSetMa = clampCurrentMa(surveyConfig.maxCurrent ?? HW.I_MAX_MA);
+  const vbusV = instrument.vbusV && instrument.vbusV > 0 ? instrument.vbusV : HW.VBUS_MAX_V;
+  const contactSummary = buildContactSummary(cr, vbusV, iSetMa, skippedElectrodes);
+
+  const vbatMinRaw = Number(req.query.vbatMinV ?? 11.5);
+  const vbatMinV = Number.isFinite(vbatMinRaw) ? Math.max(10.5, Math.min(13.0, vbatMinRaw)) : 11.5;
+  const vbatV = Number(((instrument.vbatMv ?? 12460) / 1000).toFixed(2));
 
   const storage = getStorageMetrics();
-  const contactPass = cr.length > 0 && badElectrodes.length === 0;
-  const batteryPass = instrument.batteryPct >= 20;
-  const memoryPass = storage.freeMb >= 50;
-  const allPassed = contactPass && batteryPass && memoryPass;
+  const signalEst = estimateMinDeltaVMv(surveyConfig, 50);
+
+  const linkPass = Boolean(instrument.connected) && instrument.state !== 'OFFLINE_BUFFERING';
+  const estopPass = instrument.estop !== true;
+  const localConfirmNeeded = iSetMa > HW.I_LOCAL_CONFIRM_MA;
+  const armedPass = instrument.armed === true && (!localConfirmNeeded || instrument.localConfirmed === true);
+  const contactPass =
+    Boolean(contactSummary) &&
+    (contactSummary?.badLoops.length ?? 1) === 0 &&
+    (contactSummary?.badElectrodes.length ?? 1) === 0;
+  const batteryPass = vbatV >= vbatMinV && instrument.batteryPct >= 20;
+  const memoryPass =
+    instrument.sdOk !== false &&
+    (storage.deviceSdFreeMb === null || storage.deviceSdFreeMb >= 50) &&
+    (storage.gatewayFreeMb === null || storage.gatewayFreeMb >= 50);
+  const deltaVPass = signalEst.minDeltaVMv >= 0.1;
+
+  const allPassed = linkPass && estopPass && armedPass && contactPass && batteryPass && memoryPass && deltaVPass;
 
   let blockReason = '';
-  if (!contactPass) {
+  if (!linkPass) {
+    blockReason = 'Sin enlace estable con el controlador ERT (verifique conexión Wi-Fi :81).';
+  } else if (!estopPass) {
+    blockReason = 'E_ESTOP: Pulsador físico de emergencia activo. Libere E-STOP antes de continuar.';
+  } else if (!armedPass) {
+    blockReason =
+      instrument.armed !== true
+        ? 'E_NOT_ARMED: Transmisor desarmado. Active el interruptor físico ENABLE TX en el equipo.'
+        : `E_LOCAL_CONFIRM: I_set = ${iSetMa} mA (> 50 mA) requiere confirmación local en el equipo.`;
+  } else if (!contactPass) {
     blockReason =
       cr.length === 0
         ? 'Prueba de contacto no realizada. Ejecute QC de Picas antes de inyectar.'
-        : `Hay ${badElectrodes.length} electrodo(s) con resistencia > 5.0 kΩ. Huméctelos con agua salada u omítalos.`;
+        : `Lazo C1–C2 excede 0.8·R_max (${contactSummary?.acceptableKohm} kΩ para ${iSetMa} mA @ ${contactSummary?.effectiveVbusV} V).`;
   } else if (!batteryPass) {
-    blockReason = 'Batería baja (< 20%). Recargue antes de iniciar adquisición.';
+    blockReason = `Batería insuficiente (${vbatV} V / ${Math.round(instrument.batteryPct)}%; mínimo ${vbatMinV} V).`;
   } else if (!memoryPass) {
-    blockReason = `Espacio insuficiente en microSD (${storage.freeMb.toFixed(1)} MB libres).`;
+    blockReason =
+      instrument.sdOk === false
+        ? 'E_SD: Falla de microSD reportada por el controlador.'
+        : `Almacenamiento libre insuficiente (< 50 MB).`;
+  } else if (!deltaVPass) {
+    blockReason = `Señal estimada ΔV = ${signalEst.minDeltaVMv} mV (< 0.1 mV en nMax). Aumente I_set o reduzca nMax.`;
   }
 
   res.json({
@@ -958,25 +1361,52 @@ app.get('/api/instrument/preflight-check', (_req: Request, res: Response) => {
     allPassed,
     blockReason,
     checks: {
+      link: {
+        pass: linkPass,
+        title: 'Enlace Controlador (WS :81 / Driver)',
+        detail: linkPass ? `Conectado (${driver.driverName}, RSSI ${instrument.rssiDbm} dBm)` : `Desconectado (${instrument.state})`,
+      },
+      estop: {
+        pass: estopPass,
+        title: 'Pulsador E-STOP Físico',
+        detail: estopPass ? 'Liberado (seguridad operativa)' : 'ACTIVO — Corte físico en gate-drivers',
+      },
+      armed: {
+        pass: armedPass,
+        title: localConfirmNeeded ? 'Armado Físico + Conf. Local (> 50 mA)' : 'Armado Físico TX (ENABLE TX)',
+        detail:
+          instrument.armed !== true
+            ? 'Desarmado (enable físico en OFF)'
+            : localConfirmNeeded && !instrument.localConfirmed
+            ? `Armado, falta confirmación local para ${iSetMa} mA`
+            : `ARMADO (${iSetMa} mA autorizado)`,
+      },
       contact: {
         pass: contactPass,
-        title: 'Contacto de Electrodos (< 5.0 kΩ)',
+        title: contactSummary
+          ? `Lazo C1–C2 ≤ ${contactSummary.acceptableKohm} kΩ (0.8·R_max @ ${iSetMa} mA)`
+          : 'Lazo C1–C2 (0.8·R_max dinámico)',
         detail:
           cr.length === 0
             ? 'Pendiente de prueba'
-            : badElectrodes.length === 0
-            ? `${cr.length} picas conformes`
-            : `${badElectrodes.length} picas críticas`,
+            : contactPass
+            ? `Peor lazo ${contactSummary?.worstLoopKohm} kΩ ≤ ${contactSummary?.acceptableKohm} kΩ`
+            : `${contactSummary?.badLoops.length || 0} lazos y ${contactSummary?.badElectrodes.length || 0} picas fuera de rango`,
       },
       battery: {
         pass: batteryPass,
-        title: 'Batería bajo Carga (≥ 20%)',
-        detail: `Carga actual: ${Math.round(instrument.batteryPct)}%`,
+        title: `Batería bajo Carga (≥ ${vbatMinV.toFixed(1)} V y ≥ 20%)`,
+        detail: `${vbatV.toFixed(2)} V · ${Math.round(instrument.batteryPct)}%`,
       },
       memory: {
         pass: memoryPass,
-        title: 'Almacenamiento microSD (≥ 50 MB libres)',
-        detail: `Disponibles: ${storage.freeMb.toFixed(1)} MB libres (${storage.freePct}%)`,
+        title: 'microSD Equipo + Disco Gateway (≥ 50 MB)',
+        detail: `SD Equipo: ${storage.deviceSdFreeMb !== null ? `${storage.deviceSdFreeMb.toFixed(1)} MB` : instrument.sdOk ? 'OK' : 'E_SD'} · Gateway: ${storage.gatewayFreeMb !== null ? `${storage.gatewayFreeMb.toFixed(1)} MB` : 'N/D'}`,
+      },
+      deltaV: {
+        pass: deltaVPass,
+        title: 'Señal Mínima Estimada (ΔV ≥ 0.1 mV @ 50 Ω·m)',
+        detail: `ΔV_min ≈ ${signalEst.minDeltaVMv} mV (|K|_max = ${signalEst.maxAbsK} m, I = ${iSetMa} mA)`,
       },
     },
     skippedElectrodes,
@@ -991,6 +1421,9 @@ app.post('/api/survey/config', async (req: Request, res: Response) => {
   }
 
   surveyConfig = nextCfg;
+  if (driver instanceof SimDriver) {
+    driver.setConfiguredCurrentMa(surveyConfig.maxCurrent || 200);
+  }
   if (surveySession.isRunning) {
     surveySession.isRunning = false;
     await driver.stop();
@@ -1006,7 +1439,12 @@ app.post('/api/survey/config', async (req: Request, res: Response) => {
     instrument.state = 'IDLE';
   }
 
-  res.json({ status: 'ok', config: surveyConfig, capabilities: getHardwareCapabilities() });
+  res.json({
+    status: 'ok',
+    config: surveyConfig,
+    capabilities: getHardwareCapabilities(),
+    driverCapabilities: driver.capabilities,
+  });
 });
 
 app.post('/api/survey/sequence', (req: Request, res: Response) => {
@@ -1036,7 +1474,9 @@ app.post('/api/survey/sequence', (req: Request, res: Response) => {
 
   let maxArraySpanM = 0;
   rawPoints.forEach((pt) => {
-    const validElectrodeIndices = pt.p.filter((e) => e > 0);
+    const validElectrodeIndices = pt.p.filter(
+      (e): e is number => !isRemoteElectrode(e) && typeof e === 'number' && e > 0
+    );
     if (validElectrodeIndices.length >= 2) {
       const minE = Math.min(...validElectrodeIndices);
       const maxE = Math.max(...validElectrodeIndices);
@@ -1082,6 +1522,7 @@ app.post('/api/survey/sequence', (req: Request, res: Response) => {
 });
 
 app.post('/api/instrument/apply-hardware-settings', (req: Request, res: Response) => {
+  if (!requireCapability('applyHardwareSettings', res, 'apply-hardware-settings no soportado; parámetros se envían dentro de START_SEQUENCE.')) return;
   const updates = (req.body || {}) as Record<string, unknown>;
   const { config: nextCfg, error } = normalizeSurveyConfigPatch(updates, surveyConfig);
   if (error) {
@@ -1089,6 +1530,9 @@ app.post('/api/instrument/apply-hardware-settings', (req: Request, res: Response
   }
   surveyConfig = nextCfg;
   const clampedCurrent = clampCurrentMa(surveyConfig.maxCurrent ?? HW.I_MAX_MA);
+  if (driver instanceof SimDriver) {
+    driver.setConfiguredCurrentMa(clampedCurrent);
+  }
 
   res.json({
     status: 'ok',
@@ -1098,6 +1542,7 @@ app.post('/api/instrument/apply-hardware-settings', (req: Request, res: Response
       maxStacks: surveyConfig.maxStacks ?? 6,
       stackErrorThreshold: surveyConfig.stackErrorThreshold ?? 2.0,
       measureTime: surveyConfig.measureTime ?? 1.2,
+      mainsHz: surveyConfig.mainsHz ?? 50,
       isIP: Boolean(surveyConfig.isIP),
       ipCycle: surveyConfig.ipCycle ?? 2.0,
       tHalfMs: surveyConfig.tHalfMs ?? 2000,
@@ -1111,6 +1556,7 @@ app.post('/api/instrument/apply-hardware-settings', (req: Request, res: Response
 });
 
 app.get('/api/instrument/readback', (_req: Request, res: Response) => {
+  if (!requireCapability('readback', res, 'readback de registros no soportado por el controlador; use GET_STATUS.')) return;
   res.json({
     status: 'ok',
     handshake: 'CONFIRMED',
@@ -1125,6 +1571,7 @@ app.get('/api/instrument/readback', (_req: Request, res: Response) => {
       maxStacks: surveyConfig.maxStacks ?? 6,
       stackErrorThreshold: surveyConfig.stackErrorThreshold ?? 2.0,
       measureTime: surveyConfig.measureTime ?? 1.2,
+      mainsHz: surveyConfig.mainsHz ?? 50,
       isIP: Boolean(surveyConfig.isIP),
       ipCycle: surveyConfig.ipCycle ?? 2.0,
       transmitterPowerW: 84,
@@ -1139,14 +1586,33 @@ app.get('/api/instrument/readback', (_req: Request, res: Response) => {
 
 app.post('/api/survey/start', async (_req: Request, res: Response) => {
   if (!instrument.connected) {
-    return res.status(400).json({ error: 'Equipo no conectado. Enlaza por Wi-Fi primero.' });
+    return res.status(400).json({ error_code: 'E_LINK', error: 'Equipo no conectado. Enlaza por Wi-Fi primero.' });
   }
   if (instrument.sdOk === false) {
-    return res.status(400).json({ error: 'E_SD: microSD no disponible; inicio bloqueado por seguridad.' });
+    return res.status(400).json({ error_code: 'E_SD', error: 'E_SD: microSD no disponible; inicio bloqueado por seguridad.' });
   }
   if (instrument.estop === true) {
-    return res.status(400).json({ error: 'E-STOP físico activo; libere el pulsador y re-arme TX antes de iniciar.' });
+    return res.status(400).json({
+      error_code: 'E_ESTOP',
+      error: 'E_ESTOP: Pulsador físico E-STOP activo; libere el pulsador y re-arme TX antes de iniciar.',
+    });
   }
+  if (instrument.armed !== true) {
+    return res.status(400).json({
+      error_code: 'E_NOT_ARMED',
+      error: 'E_NOT_ARMED: Transmisor desarmado físicamente. Active el interruptor ENABLE TX en el equipo.',
+    });
+  }
+  const targetMa = clampCurrentMa(surveyConfig.maxCurrent ?? HW.I_MAX_MA);
+  if (targetMa > HW.I_LOCAL_CONFIRM_MA && instrument.localConfirmed !== true) {
+    return res.status(400).json({
+      error_code: 'E_LOCAL_CONFIRM',
+      error: `E_LOCAL_CONFIRM: I_set = ${targetMa} mA (> 50 mA) requiere confirmación física local en el equipo (M-05).`,
+    });
+  }
+
+  const activeDriverTag = driver.isSimulator ? 'sim' : (driver.driverName || 'Esp32WsDriver');
+  const mainsHz: 50 | 60 = surveyConfig.mainsHz === 60 ? 60 : 50;
 
   const isStartingFresh = surveySession.points.length === 0 || surveySession.currentIndex >= surveySession.points.length;
   if (isStartingFresh) {
@@ -1157,14 +1623,12 @@ app.post('/api/survey/start', async (_req: Request, res: Response) => {
     surveySession.completedAt = null;
     surveySession.sid = Math.floor(Date.now() / 1000);
 
-    const baseName = generateStandardFilename({
-      project: surveyConfig.jobName,
-      line: 'L01',
-      arrayType: surveyConfig.arrayType,
-      spacing: surveyConfig.spacing,
-      date: new Date(),
+    const baseName = buildSurveyBaseName(new Date());
+    diskJournal.beginSession(surveySession.sid, `${baseName}.jsonl`, baseName, surveyConfig, {
+      driver: activeDriverTag,
+      fwVersion: instrument.firmware,
+      mainsHz,
     });
-    diskJournal.beginSession(surveySession.sid, `${baseName}.jsonl`, baseName, surveyConfig);
   }
 
   if (surveySession.points.length === 0) {
@@ -1173,7 +1637,6 @@ app.post('/api/survey/start', async (_req: Request, res: Response) => {
 
   surveySession.isRunning = true;
   instrument.state = 'RUNNING';
-  instrument.estop = false;
   instrument.progress = computeProgress();
 
   try {
@@ -1185,11 +1648,12 @@ app.post('/api/survey/start', async (_req: Request, res: Response) => {
       spacing: surveyConfig.spacing,
       nMin: surveyConfig.nMin ?? 1,
       nMax: Math.min(surveyConfig.nMax ?? 8, 10),
-      maxCurrentMa: clampCurrentMa(surveyConfig.maxCurrent ?? HW.I_MAX_MA),
+      maxCurrentMa: targetMa,
       measureTimeSec: surveyConfig.measureTime ?? 1.2,
+      mainsHz,
       isIP: Boolean(surveyConfig.isIP),
       ipCycleSec: surveyConfig.ipCycle ?? 2.0,
-      tHalfMs: snapTo20Ms(surveyConfig.tHalfMs ?? (surveyConfig.ipCycle ?? 2.0) * 1000),
+      tHalfMs: snapToMainsGridMs(surveyConfig.tHalfMs ?? (surveyConfig.ipCycle ?? 2.0) * 1000, mainsHz),
       ipWindows: surveyConfig.ipWindows ?? [...DEFAULT_IP_WINDOWS_MS],
       stackCycles: surveyConfig.stackCycles ?? 4,
       minStacks: surveyConfig.minStacks ?? 2,
@@ -1212,6 +1676,7 @@ app.post('/api/survey/start', async (_req: Request, res: Response) => {
     lastSeq: diskJournal.getLastSeq(),
     totalPoints: surveySession.points.length,
     currentIndex: surveySession.currentIndex,
+    driver: activeDriverTag,
   });
 
   res.json({
@@ -1221,10 +1686,12 @@ app.post('/api/survey/start', async (_req: Request, res: Response) => {
     lastSeq: diskJournal.getLastSeq(),
     totalPoints: surveySession.points.length,
     currentIndex: surveySession.currentIndex,
+    driver: activeDriverTag,
   });
 });
 
 app.post('/api/survey/pause', async (_req: Request, res: Response) => {
+  if (!requireCapability('pause', res, 'Pausa de secuencia no soportada en este controlador; utilice STOP y reanude con fromSeq.')) return;
   surveySession.isRunning = false;
   await driver.stop();
   instrument.state = 'PAUSED';
@@ -1278,25 +1745,31 @@ app.post('/api/survey/resync', async (req: Request, res: Response) => {
 });
 
 app.post('/api/survey/step', async (_req: Request, res: Response) => {
+  if (!requireCapability('step', res, 'Disparo paso a paso disponible solo en SimDriver.')) return;
   if (!(driver instanceof SimDriver)) {
-    return res.status(400).json({ error: 'Disparo paso a paso disponible solo en SimDriver.' });
+    return res.status(501).json({ error_code: 'E_UNSUPPORTED', error: 'Disparo paso a paso disponible solo en SimDriver.' });
+  }
+  if (instrument.estop === true) {
+    return res.status(400).json({ error_code: 'E_ESTOP', error: 'E_ESTOP activo.' });
+  }
+  if (instrument.armed !== true) {
+    return res.status(400).json({ error_code: 'E_NOT_ARMED', error: 'E_NOT_ARMED: Active ENABLE TX en el panel simulado.' });
   }
   if (!instrument.connected) {
     await driver.connect();
     instrument.connected = true;
   }
+  const mainsHz: 50 | 60 = surveyConfig.mainsHz === 60 ? 60 : 50;
   if (surveySession.points.length === 0) {
     surveySession.points = generateSequence(surveyConfig);
     surveySession.currentIndex = 0;
     surveySession.sid = Math.floor(Date.now() / 1000);
-    const baseName = generateStandardFilename({
-      project: surveyConfig.jobName,
-      line: 'L01',
-      arrayType: surveyConfig.arrayType,
-      spacing: surveyConfig.spacing,
-      date: new Date(),
+    const baseName = buildSurveyBaseName(new Date());
+    diskJournal.beginSession(surveySession.sid, `${baseName}.jsonl`, baseName, surveyConfig, {
+      driver: 'sim',
+      fwVersion: instrument.firmware,
+      mainsHz,
     });
-    diskJournal.beginSession(surveySession.sid, `${baseName}.jsonl`, baseName, surveyConfig);
     await driver.start({
       sid: surveySession.sid,
       jobName: surveyConfig.jobName,
@@ -1307,9 +1780,10 @@ app.post('/api/survey/step', async (_req: Request, res: Response) => {
       nMax: Math.min(surveyConfig.nMax ?? 8, 10),
       maxCurrentMa: clampCurrentMa(surveyConfig.maxCurrent ?? HW.I_MAX_MA),
       measureTimeSec: surveyConfig.measureTime ?? 1.2,
+      mainsHz,
       isIP: Boolean(surveyConfig.isIP),
       ipCycleSec: surveyConfig.ipCycle ?? 2.0,
-      tHalfMs: snapTo20Ms(surveyConfig.tHalfMs ?? (surveyConfig.ipCycle ?? 2.0) * 1000),
+      tHalfMs: snapToMainsGridMs(surveyConfig.tHalfMs ?? (surveyConfig.ipCycle ?? 2.0) * 1000, mainsHz),
       ipWindows: surveyConfig.ipWindows ?? [...DEFAULT_IP_WINDOWS_MS],
       stackCycles: surveyConfig.stackCycles ?? 4,
       minStacks: surveyConfig.minStacks ?? 2,
@@ -1365,6 +1839,7 @@ app.post('/api/survey/reset', async (_req: Request, res: Response) => {
 });
 
 app.post('/api/survey/remeasure', (req: Request, res: Response) => {
+  if (!requireCapability('remeasure', res, 'Remediación in-place no soportada por este firmware (requiere spec rev 1.2 rows[]).')) return;
   if (surveySession.points.length === 0 || surveySession.currentIndex === 0) {
     return res.status(400).json({ error: 'No hay puntos medidos todavía para remedir.' });
   }
@@ -1396,7 +1871,12 @@ app.post('/api/survey/remeasure', (req: Request, res: Response) => {
 
   const activeFilename = diskJournal.getActiveFilename();
   if (activeFilename) {
-    diskJournal.writeFullJsonl(activeFilename, activeFilename.replace(/\.jsonl$/i, ''), measured, surveyConfig);
+    diskJournal.writeFullJsonl(activeFilename, activeFilename.replace(/\.jsonl$/i, ''), measured, surveyConfig, {
+      driver: driver.isSimulator ? 'sim' : (driver.driverName || 'Esp32WsDriver'),
+      sid: surveySession.sid,
+      fwVersion: instrument.firmware,
+      mainsHz: surveyConfig.mainsHz === 60 ? 60 : 50,
+    });
   }
 
   const newAvgErr = measured.length > 0
@@ -1417,7 +1897,13 @@ app.post('/api/survey/remeasure', (req: Request, res: Response) => {
   res.json(result);
 });
 
-app.get('/api/survey/state', (_req: Request, res: Response) => {
+app.get('/api/survey/state', (req: Request, res: Response) => {
+  if (!isAuthorizedRead(req)) {
+    return res.status(401).json({
+      error_code: 'E_AUTH_REQUIRED',
+      error: 'Autenticación requerida para leer estado de adquisición.',
+    });
+  }
   res.json({
     status: 'ok',
     sid: surveySession.sid,
@@ -1432,7 +1918,13 @@ app.get('/api/survey/state', (_req: Request, res: Response) => {
   });
 });
 
-app.get('/api/files', (_req: Request, res: Response) => {
+app.get('/api/files', (req: Request, res: Response) => {
+  if (!isAuthorizedRead(req)) {
+    return res.status(401).json({
+      error_code: 'E_AUTH_REQUIRED',
+      error: 'Autenticación requerida para listar archivos.',
+    });
+  }
   const filesList = Array.from(storedFiles.values()).sort(
     (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
   );
@@ -1444,12 +1936,26 @@ app.get('/api/instrument/storage', (_req: Request, res: Response) => {
 
   res.json({
     status: 'ok',
+    deviceSd: {
+      sdOk: instrument.sdOk !== false,
+      freeMb: storage.deviceSdFreeMb,
+      source: driver.isSimulator ? 'SimDriver microSD' : 'Controlador ESP32 microSD',
+    },
+    gatewayDisk: {
+      dataDir: diskJournal.dataDir,
+      freeMb: storage.gatewayFreeMb,
+      usedMb: storage.usedMb,
+      filesCount: storage.filesCount,
+    },
     totalMb: storage.totalMb,
     usedMb: storage.usedMb,
     freeMb: storage.freeMb,
     freePct: storage.freePct,
     filesCount: storage.filesCount,
-    sdStatus: 'microSD Operativa · JSONL §2.5 en disco',
+    sdStatus:
+      instrument.sdOk === false
+        ? 'E_SD: Falla de microSD en controlador'
+        : 'microSD Equipo + Journal JSONL §2.5 en Gateway',
     backupBatteryV: 3.2,
   });
 });
@@ -1501,6 +2007,9 @@ function loadPointsForExport(filename: string): {
 }
 
 app.get('/api/files/:filename/export', (req: Request, res: Response) => {
+  if (!isAuthorizedRead(req)) {
+    return res.status(401).json({ error_code: 'E_AUTH_REQUIRED', error: 'Autenticación requerida para exportar.' });
+  }
   const filename = String(req.params.filename);
   const format = ((req.query.format as string) || 'jsonl').toLowerCase();
 
@@ -1548,6 +2057,9 @@ app.get('/api/files/:filename/export', (req: Request, res: Response) => {
 });
 
 app.get('/api/files/:filename/zip', (req: Request, res: Response) => {
+  if (!isAuthorizedRead(req)) {
+    return res.status(401).json({ error_code: 'E_AUTH_REQUIRED', error: 'Autenticación requerida para descargar ZIP.' });
+  }
   const filename = String(req.params.filename);
   const loaded = loadPointsForExport(filename);
   if (!loaded || loaded.points.length === 0) {
@@ -1564,18 +2076,20 @@ app.get('/api/files/:filename/zip', (req: Request, res: Response) => {
 
   const qcReport = [
     `========================================================================`,
-    `CERTIFICADO DE LEVANTAMIENTO ERT/IP Y CONTROL DE CALIDAD`,
+    `REPORTE DE CAMPO ERT/IP Y CONTROL DE CALIDAD`,
     `========================================================================`,
     `Nombre de Archivo: ${fileEntry?.name || filename}`,
     `Proyecto / Línea: ${baseName}`,
+    `ID de Sesión (SID): ${fileEntry?.metadata?.sid ?? surveySession.sid ?? 'N/D'}`,
     `Fecha Fin de Adquisición: ${fileEntry?.createdAt || new Date().toISOString()}`,
     `Hash de Integridad (SHA-256): ${fileEntry?.metadata?.hashSha256 || crypto.createHash('sha256').update(jsonlContent).digest('hex')}`,
     `------------------------------------------------------------------------`,
     `EQUIPO & CALIBRACIÓN:`,
     `• Instrumento: Consola ERT/IP (Tx ≤ 84 W · RX 1CH V + 1CH I)`,
-    `• Driver Activo: ${driver.driverName || 'SimDriver'}`,
+    `• Driver Activo: ${fileEntry?.metadata?.driver || (driver.isSimulator ? 'sim' : driver.driverName || 'Esp32WsDriver')}`,
     `• Número de Serie: ${fileEntry?.metadata?.serialNumber || 'ERT-CTRL-0104'}`,
-    `• Versión de Firmware: ${fileEntry?.metadata?.firmware || 'v1.0'}`,
+    `• Versión de Firmware (fw_version): ${fileEntry?.metadata?.firmware || instrument.firmware}`,
+    `• Calibración Patrón 100 Ω E96: ${fileEntry?.metadata?.lastCalibration ? `${fileEntry.metadata.lastCalibration.measuredOhm} Ω (error ${fileEntry.metadata.lastCalibration.errorPct}%, ${fileEntry.metadata.lastCalibration.passed ? 'PASS' : 'FAIL'})` : instrument.lastCalibration ? `${instrument.lastCalibration.measuredOhm} Ω (error ${instrument.lastCalibration.errorPct}%, ${instrument.lastCalibration.passed ? 'PASS' : 'FAIL'})` : 'No ejecutada en sesión'}`,
     `• Operador Responsable: ${fileEntry?.metadata?.operator || 'Ing. Geofísico de Terreno'}`,
     `------------------------------------------------------------------------`,
     `PARÁMETROS DE CAMPO:`,
@@ -1585,7 +2099,8 @@ app.get('/api/files/:filename/zip', (req: Request, res: Response) => {
     `• Total de Cuadripolos Medidos: ${pts.length}`,
     `• Corriente Máxima: ${clampCurrentMa(config.maxCurrent || HW.I_MAX_MA)} mA`,
     `• Voltaje Máximo Transmisor: ${HW.VBUS_MAX_V} V (Potencia ≤ 84 W)`,
-    `• Stacks: Mín ${config.minStacks || 2} - Máx ${config.maxStacks || 6} (Umbral RMS < ${config.stackErrorThreshold || 2.0}%)`,
+    `• Frecuencia de Red (mains_hz): ${config.mainsHz ?? 50} Hz`,
+    `• Stacks: Mín ${config.minStacks || 2} - Máx ${config.maxStacks || 6} (Repetibilidad err_thr < ${config.stackErrorThreshold || 2.0}%)`,
     `• Polarización Inducida: ${config.isIP ? `TDIP Activo (Ciclo ${config.ipCycle || 2.0}s, Ventanas M1-M6)` : 'DC Pura (Sin TDIP)'}`,
     `------------------------------------------------------------------------`,
     `CONTENIDO DEL PAQUETE:`,
@@ -1593,7 +2108,7 @@ app.get('/api/files/:filename/zip', (req: Request, res: Response) => {
     `2. ${baseName}.dat      -> Formato Res2DInv (M.H. Loke) con topografía`,
     `3. ${baseName}.z2d      -> Formato ZondRes2D con topografía real`,
     `4. ${baseName}.csv      -> Tabla de Datos Crudos y Geométricos`,
-    `5. METADATA_QC.txt     -> Este documento de certificación`,
+    `5. METADATA_QC.txt     -> Este reporte de campo y control de calidad`,
     `========================================================================`,
   ].join('\r\n');
 
@@ -1657,6 +2172,19 @@ app.delete('/api/files/:filename', (req: Request, res: Response) => {
 });
 
 app.get('/api/survey/events', (req: Request, res: Response) => {
+  if ('token' in req.query) {
+    return res.status(400).json({
+      error_code: 'E_TOKEN_IN_URL',
+      error: 'Prohibido pasar ?token= en la URL; use cookie HttpOnly emitida por POST /api/login.',
+    });
+  }
+  if (!isAuthorizedCookie(req)) {
+    return res.status(401).json({
+      error_code: 'E_AUTH_REQUIRED',
+      error: 'Sesión HttpOnly requerida para EventSource. Autentíquese en POST /api/login.',
+    });
+  }
+
   res.writeHead(200, {
     'Content-Type': 'text/event-stream',
     'Cache-Control': 'no-cache',
@@ -1668,12 +2196,45 @@ app.get('/api/survey/events', (req: Request, res: Response) => {
       status: 'connected',
       driver: driver.driverName || 'SimDriver',
       simulator: Boolean(driver.isSimulator),
+      driverEnvConfigured: DRIVER_ENV_EXPLICIT,
       sid: surveySession.sid,
       lastSeq: diskJournal.getLastSeq(),
       currentIndex: surveySession.currentIndex,
       totalPoints: surveySession.points.length,
     })}\n\n`
   );
+
+  // Replay missed points on SSE reconnect using Last-Event-ID (<sid>:<seq>)
+  const lastEventId = (req.get('last-event-id') || '').trim();
+  const idMatch = lastEventId.match(/^(\d+):(\d+)$/);
+  if (idMatch) {
+    const clientSid = Number(idMatch[1]);
+    const clientSeq = Number(idMatch[2]);
+    if (clientSid > 0 && clientSid === surveySession.sid && clientSeq < surveySession.currentIndex) {
+      for (let idx = clientSeq; idx < surveySession.currentIndex; idx++) {
+        const pt = surveySession.points[idx];
+        if (!pt) continue;
+        const ptSeq = idx + 1;
+        res.write(
+          `id: ${clientSid}:${ptSeq}\nevent: shot_update\ndata: ${JSON.stringify({
+            sid: clientSid,
+            seq: ptSeq,
+            replay: true,
+            lastSeq: diskJournal.getLastSeq(),
+            currentIndex: surveySession.currentIndex,
+            totalPoints: surveySession.points.length,
+            batch: [pt],
+            activeElectrodes: surveySession.activeElectrodes,
+            state: instrument.state,
+            progress: computeProgress(),
+            batteryPct: Math.round(instrument.batteryPct),
+            rssiDbm: instrument.rssiDbm,
+          })}\n\n`
+        );
+      }
+    }
+  }
+
   sseClients.push(res);
 
   const keepAlive = setInterval(() => {
@@ -1710,8 +2271,10 @@ async function startServer() {
     });
   }
 
-  app.listen(Number(PORT), '0.0.0.0', () => {
-    console.log(`[ERT/IP Gateway] HTTP server active on http://0.0.0.0:${PORT} (driver=${driver.driverName}, dataDir=${diskJournal.dataDir})`);
+  app.listen(Number(PORT), BIND_HOST, () => {
+    console.log(
+      `[ERT/IP Gateway] HTTP server active on http://${BIND_HOST}:${PORT} (driver=${driver.driverName}, dataDir=${diskJournal.dataDir})`
+    );
   });
 }
 

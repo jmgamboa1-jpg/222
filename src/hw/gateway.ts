@@ -2,12 +2,14 @@ import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
 import {
+  ElectrodeRef,
   QuadripolePoint,
   SequenceConfig,
   calculateGeometricFactor,
   computeReadingWeight,
   formatJSONL,
   getEdwardsDepthCoefficient,
+  isRemoteElectrode,
 } from '../utils/ert-math';
 import { HW, Reading } from './driver';
 
@@ -15,6 +17,7 @@ export interface ParsedJSONLSurvey {
   header: Record<string, unknown> | null;
   points: QuadripolePoint[];
   configPatch: Partial<SequenceConfig & { jobName: string }>;
+  tornLinesDiscarded?: number;
 }
 
 /**
@@ -43,24 +46,32 @@ export function resolveConfinedFile(baseDir: string, filename: string): string {
   return resolved;
 }
 
+function toElectrodeRef(raw: unknown): ElectrodeRef {
+  if (raw === null || raw === undefined || raw === '*' || raw === '*C2') return null;
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
 /**
  * Parses a JSONL stream (Spec §2.5) back into header metadata + QuadripolePoints.
+ * Safely discards any torn partial line at EOF.
  */
 export function parseJSONL(content: string): ParsedJSONLSurvey {
-  const lines = content
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter(Boolean);
+  const rawLines = content.split(/\r?\n/);
+  const lines = rawLines.map((l) => l.trim()).filter(Boolean);
 
   let header: Record<string, unknown> | null = null;
   const points: QuadripolePoint[] = [];
   const configPatch: Partial<SequenceConfig & { jobName: string }> = {};
+  let tornLinesDiscarded = 0;
 
-  for (const line of lines) {
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
     let parsed: Record<string, unknown>;
     try {
       parsed = JSON.parse(line) as Record<string, unknown>;
     } catch {
+      tornLinesDiscarded += 1;
       continue;
     }
 
@@ -73,14 +84,15 @@ export function parseJSONL(content: string): ParsedJSONLSurvey {
       if (typeof parsed.isIP === 'boolean') configPatch.isIP = parsed.isIP;
       if (typeof parsed.ipCycleSec === 'number') configPatch.ipCycle = parsed.ipCycleSec;
       if (typeof parsed.maxCurrentMa === 'number') configPatch.maxCurrent = parsed.maxCurrentMa;
+      if (parsed.mains_hz === 50 || parsed.mains_hz === 60) configPatch.mainsHz = parsed.mains_hz;
       continue;
     }
 
     if (parsed.recordType === 'quadripole' || parsed.type === 'shot' || typeof parsed.rho_ohm_m === 'number') {
-      const a = Number(parsed.a ?? parsed.c1 ?? 0);
-      const b = Number(parsed.b ?? parsed.c2 ?? 0);
-      const m = Number(parsed.m ?? parsed.p1 ?? 0);
-      const n = Number(parsed.n ?? parsed.p2 ?? 0);
+      const a = toElectrodeRef(parsed.a ?? parsed.c1);
+      const b = toElectrodeRef(parsed.b ?? parsed.c2);
+      const m = toElectrodeRef(parsed.m ?? parsed.p1);
+      const n = toElectrodeRef(parsed.n ?? parsed.p2);
       const vMv = Number(parsed.v_mv ?? 0);
       const iMa = Number(parsed.i_ma ?? 0);
       const kM = Number(parsed.k_m ?? 1);
@@ -89,10 +101,17 @@ export function parseJSONL(content: string): ParsedJSONLSurvey {
 
       const errPct = Number(parsed.err_pct ?? 0);
       const isSaturated = Boolean(parsed.saturated) || parsed.error_code === 'E_SAT_CURRENT';
+      const isAdcClip = parsed.error_code === 'E_ADC_CLIP' || Math.abs(vMv) > 4750;
       const weight =
         typeof parsed.weight === 'number'
           ? parsed.weight
-          : computeReadingWeight(errPct, isSaturated);
+          : computeReadingWeight(errPct, {
+              saturated: isSaturated,
+              adcClipped: isAdcClip,
+              k: kM,
+              r: rOhm,
+              vMv,
+            });
 
       points.push({
         id: Number(parsed.id ?? parsed.seq ?? points.length + 1),
@@ -107,20 +126,22 @@ export function parseJSONL(content: string): ParsedJSONLSurvey {
         err: errPct,
         weight,
         cycles: Number(parsed.cycles ?? 4),
+        utcMs: typeof parsed.utc_ms === 'number' ? parsed.utc_ms : undefined,
         ip: typeof parsed.ip_mv_v === 'number' ? parsed.ip_mv_v : undefined,
         ipDecay: Array.isArray(parsed.ip_decay) ? parsed.ip_decay.map(Number) : undefined,
         sp: typeof parsed.sp_mv === 'number' ? parsed.sp_mv : undefined,
         channel: 1,
-        status: (parsed.status as QuadripolePoint['status']) || (isSaturated ? 'rejected' : 'measured'),
+        status: (parsed.status as QuadripolePoint['status']) || (weight === 0 ? 'rejected' : 'measured'),
       });
     }
   }
 
-  return { header, points, configPatch };
+  return { header, points, configPatch, tornLinesDiscarded };
 }
 
 /**
- * Converts a hardware Reading (ESP32 WS / RPi SPI / SimDriver) into a physical QuadripolePoint.
+ * Converts a hardware Reading (ESP32 WS / SimDriver) into a physical QuadripolePoint.
+ * Enforces signed K, signed R, and Weight = 0 for E_SAT_CURRENT, E_ADC_CLIP (> 4.75 V), and K·R < 0 (M-04).
  */
 export function readingToQuadripolePoint(
   reading: Reading,
@@ -128,36 +149,51 @@ export function readingToQuadripolePoint(
   existingPoint?: QuadripolePoint
 ): QuadripolePoint {
   const spacing = config.spacing || 5;
-  const a = reading.c1;
-  const b = reading.c2;
-  const m = reading.p1;
-  const n = reading.p2;
+  const a = toElectrodeRef(reading.c1);
+  const b = toElectrodeRef(reading.c2);
+  const m = toElectrodeRef(reading.p1);
+  const n = toElectrodeRef(reading.p2);
 
   const k = existingPoint?.k ?? Number(calculateGeometricFactor(a, b, m, n, spacing).toFixed(2));
   const iMa = Math.min(HW.I_MAX_MA, Math.max(0, reading.i_ma));
-  const rOhm = iMa > 0 ? Math.abs(reading.v_mv) / iMa : 0;
+  const rOhm = iMa > 0 ? reading.v_mv / iMa : 0;
   const rho = k * rOhm;
 
   let xMid = existingPoint?.x;
   let zDepth = existingPoint?.z;
   if (xMid === undefined || zDepth === undefined) {
-    if (b <= 0) {
-      const rxMid = (m + n) / 2;
-      xMid = Number((((a + rxMid) / 2 - 1) * spacing).toFixed(2));
-      const aDip = Math.max(1, Math.abs(m - n));
-      const nFac = Math.max(1, Math.round(Math.abs(m - a) / aDip));
+    const numA = a ?? 0;
+    const numB = b ?? 0;
+    const numM = m ?? 0;
+    const numN = n ?? 0;
+    if (isRemoteElectrode(b)) {
+      const rxMid = (numM + numN) / 2;
+      xMid = Number((((numA + rxMid) / 2 - 1) * spacing).toFixed(2));
+      const aDip = Math.max(1, Math.abs(numM - numN));
+      const nFac = Math.max(1, Math.round(Math.abs(numM - numA) / aDip));
       zDepth = Number((getEdwardsDepthCoefficient('pole-dipole', nFac) * aDip * spacing).toFixed(2));
     } else {
-      xMid = Number((((a + b + m + n) / 4 - 1) * spacing).toFixed(2));
-      const aDip = Math.max(1, Math.abs(b - a));
-      const nFac = Math.max(1, Math.round(Math.abs(m - b) / aDip));
+      xMid = Number((((numA + numB + numM + numN) / 4 - 1) * spacing).toFixed(2));
+      const aDip = Math.max(1, Math.abs(numB - numA));
+      const nFac = Math.max(1, Math.round(Math.abs(numM - numB) / aDip));
       zDepth = Number((getEdwardsDepthCoefficient(config.arrayType || 'dd', nFac) * aDip * spacing).toFixed(2));
     }
   }
 
   const errThresh = config.stackErrorThreshold ?? config.errorThreshold ?? 2.0;
   const isSaturated = Boolean(reading.saturated) || reading.error_code === 'E_SAT_CURRENT';
-  const weight = computeReadingWeight(reading.err_pct, isSaturated);
+  const isAdcClipped = Math.abs(reading.v_mv) > 4750 || reading.error_code === 'E_ADC_CLIP';
+  const isNegativeKr = k * rOhm < 0;
+  const weight = computeReadingWeight(reading.err_pct, {
+    saturated: isSaturated,
+    adcClipped: isAdcClipped,
+    negativeKr: isNegativeKr,
+    k,
+    r: rOhm,
+    vMv: reading.v_mv,
+  });
+
+  const rejected = isSaturated || isAdcClipped || isNegativeKr || reading.err_pct > errThresh;
 
   return {
     id: reading.seq,
@@ -172,17 +208,59 @@ export function readingToQuadripolePoint(
     err: Number(reading.err_pct.toFixed(2)),
     weight,
     cycles: reading.cycles ?? config.stackCycles ?? 4,
+    utcMs: reading.utc_ms ?? Date.now(),
     ip: typeof reading.ip_mv_v === 'number' ? reading.ip_mv_v : undefined,
     ipDecay: reading.ip_decay,
     sp: reading.sp_mv,
     channel: 1,
-    status: isSaturated || reading.err_pct > errThresh ? 'rejected' : 'measured',
+    status: rejected ? 'rejected' : 'measured',
   };
+}
+
+function writeAndFsync(filePath: string, content: string, flags: 'w' | 'a'): void {
+  const fd = fs.openSync(filePath, flags);
+  try {
+    fs.writeSync(fd, content, undefined, 'utf8');
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/**
+ * Truncates a torn partial trailing line if power was lost mid-write.
+ */
+function repairTornTrailingLine(filePath: string): string {
+  const content = fs.readFileSync(filePath, 'utf8');
+  if (!content) return content;
+
+  const trimmedEnd = content.replace(/[\r\n]+$/, '');
+  const lastNewline = trimmedEnd.lastIndexOf('\n');
+  if (lastNewline === -1) {
+    try {
+      JSON.parse(trimmedEnd);
+      return content;
+    } catch {
+      return content;
+    }
+  }
+
+  const lastLine = trimmedEnd.slice(lastNewline + 1).trim();
+  if (!lastLine) return content;
+
+  try {
+    JSON.parse(lastLine);
+    return content;
+  } catch {
+    const repaired = trimmedEnd.slice(0, lastNewline + 1);
+    writeAndFsync(filePath, repaired, 'w');
+    return repaired;
+  }
 }
 
 /**
  * Manages gateway-level deduplication (sid + seq) and persistent JSONL storage on disk
- * so JSONL files remain the single source of truth across tab sleeps/reloads.
+ * with fsyncSync durability and torn-last-line recovery.
  */
 export class JsonlDiskJournal {
   readonly dataDir: string;
@@ -212,16 +290,25 @@ export class JsonlDiskJournal {
     return this.seenSeqs.size;
   }
 
-  beginSession(sid: number, filename: string, baseName: string, config: SequenceConfig): string {
+  beginSession(
+    sid: number,
+    filename: string,
+    baseName: string,
+    config: SequenceConfig,
+    meta?: { driver?: string; fwVersion?: string; mainsHz?: 50 | 60 }
+  ): string {
     const filePath = resolveConfinedFile(this.dataDir, filename);
     this.activeSid = sid;
     this.activeFilename = path.basename(filePath);
     this.lastSeq = 0;
     this.seenSeqs.clear();
 
-    // Write JSONL header (Spec §2.5) immediately to disk
-    const headerOnly = formatJSONL(baseName, [], config);
-    fs.writeFileSync(filePath, `${headerOnly}\n`, 'utf8');
+    // Write JSONL header (Spec §2.5) immediately to disk with fsync
+    const headerOnly = formatJSONL(baseName, [], config, {
+      ...meta,
+      sid,
+    });
+    writeAndFsync(filePath, `${headerOnly}\n`, 'w');
     return filePath;
   }
 
@@ -242,15 +329,17 @@ export class JsonlDiskJournal {
 
     if (this.activeFilename) {
       const filePath = resolveConfinedFile(this.dataDir, this.activeFilename);
+      const utcMs = pt.utcMs ?? Date.now();
       const line = JSON.stringify({
         recordType: 'quadripole',
         sid,
         seq,
         id: pt.id,
-        a: pt.p[0],
-        b: pt.p[1],
-        m: pt.p[2],
-        n: pt.p[3],
+        utc_ms: utcMs,
+        a: isRemoteElectrode(pt.p[0]) ? null : pt.p[0],
+        b: isRemoteElectrode(pt.p[1]) ? null : pt.p[1],
+        m: isRemoteElectrode(pt.p[2]) ? null : pt.p[2],
+        n: isRemoteElectrode(pt.p[3]) ? null : pt.p[3],
         x_m: pt.x,
         z_m: pt.z,
         v_mv: pt.v,
@@ -259,28 +348,37 @@ export class JsonlDiskJournal {
         r_ohm: pt.r,
         rho_ohm_m: pt.rho,
         err_pct: pt.err,
-        weight: typeof pt.weight === 'number' ? pt.weight : computeReadingWeight(pt.err),
+        weight:
+          typeof pt.weight === 'number'
+            ? pt.weight
+            : computeReadingWeight(pt.err, { vMv: pt.v, k: pt.k, r: pt.r }),
         cycles: pt.cycles,
         ip_mv_v: pt.ip ?? null,
         ip_decay: pt.ipDecay ?? null,
         sp_mv: pt.sp ?? null,
         status: pt.status ?? 'measured',
       });
-      fs.appendFileSync(filePath, `${line}\n`, 'utf8');
+      writeAndFsync(filePath, `${line}\n`, 'a');
     }
 
     return true;
   }
 
-  writeFullJsonl(filename: string, baseName: string, points: QuadripolePoint[], config: SequenceConfig): {
+  writeFullJsonl(
+    filename: string,
+    baseName: string,
+    points: QuadripolePoint[],
+    config: SequenceConfig,
+    meta?: { driver?: string; sid?: number; fwVersion?: string; mainsHz?: 50 | 60 }
+  ): {
     filePath: string;
     content: string;
     sizeBytes: number;
     hashSha256: string;
   } {
     const filePath = resolveConfinedFile(this.dataDir, filename);
-    const content = formatJSONL(baseName, points, config) + '\n';
-    fs.writeFileSync(filePath, content, 'utf8');
+    const content = formatJSONL(baseName, points, config, meta) + '\n';
+    writeAndFsync(filePath, content, 'w');
     const hashSha256 = crypto.createHash('sha256').update(content).digest('hex');
     return {
       filePath,
@@ -293,7 +391,7 @@ export class JsonlDiskJournal {
   readJsonl(filename: string): { content: string; parsed: ParsedJSONLSurvey; sizeBytes: number; hashSha256: string } | null {
     const filePath = resolveConfinedFile(this.dataDir, filename);
     if (!fs.existsSync(filePath)) return null;
-    const content = fs.readFileSync(filePath, 'utf8');
+    const content = repairTornTrailingLine(filePath);
     const hashSha256 = crypto.createHash('sha256').update(content).digest('hex');
     return {
       content,
@@ -349,8 +447,8 @@ export class JsonlDiskJournal {
     for (const filename of entries) {
       try {
         const filePath = resolveConfinedFile(this.dataDir, filename);
+        const content = repairTornTrailingLine(filePath);
         const stat = fs.statSync(filePath);
-        const content = fs.readFileSync(filePath, 'utf8');
         const parsed = parseJSONL(content);
         if (parsed.points.length === 0) continue; // skip empty in-progress journals on cold boot
         const hashSha256 = crypto.createHash('sha256').update(content).digest('hex');
@@ -371,6 +469,16 @@ export class JsonlDiskJournal {
     }
 
     return results;
+  }
+
+  getDiskFreeMb(): number | null {
+    try {
+      const st = fs.statfsSync(this.dataDir);
+      const freeBytes = Number(st.bavail) * Number(st.bsize);
+      return Number((freeBytes / (1024 * 1024)).toFixed(1));
+    } catch {
+      return null;
+    }
   }
 
   resetSession(): void {

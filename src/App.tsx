@@ -28,6 +28,10 @@ import {
   Wrench,
   Download,
   Globe,
+  KeyRound,
+  Gauge,
+  Clock,
+  Check,
 } from 'lucide-react';
 import { Pseudosection } from './components/Pseudosection';
 import { ContactTestView } from './components/ContactTestView';
@@ -38,8 +42,10 @@ import { FieldNotesModal, FieldNote } from './components/FieldNotesModal';
 import { ReportModal } from './components/ReportModal';
 import { SurveyFinalizedModal } from './components/SurveyFinalizedModal';
 import { PreFlightModal, PreFlightCheckData } from './components/PreFlightModal';
-import { QuadripolePoint, SequenceConfig } from './utils/ert-math';
+import { QuadripolePoint, SequenceConfig, computeDynamicContactThresholds } from './utils/ert-math';
 import { beeper } from './utils/audio-beeper';
+import { apiFetch, bootstrapAuthSession, loginWithToken, logoutSession } from './utils/api-client';
+import type { CalibrationResult, DriverCapabilities } from './hw/driver';
 
 const SESSION_STORAGE_KEY = 'ert_active_session_v1';
 
@@ -47,6 +53,8 @@ interface InstrumentStatus {
   connected: boolean;
   connecting: boolean;
   simulator?: boolean;
+  experimental?: boolean;
+  driverEnvConfigured?: boolean;
   driver?: string;
   state: 'IDLE' | 'RUNNING' | 'PAUSED' | 'COMPLETED' | 'OFFLINE_BUFFERING';
   progress: number;
@@ -64,18 +72,31 @@ interface InstrumentStatus {
   tap?: number;
   armed?: boolean;
   estop?: boolean;
+  localConfirmed?: boolean;
   sdOk?: boolean;
+  sdFreeMb?: number;
   spMv?: number;
   host?: string;
+  lastCalibration?: CalibrationResult | null;
 }
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<'survey' | 'contact' | 'config' | 'files'>('survey');
-  const [isSunlightMode, setIsSunlightMode] = useState(true);
+  const [isSunlightMode, setIsSunlightMode] = useState<boolean>(() => {
+    try {
+      const raw = localStorage.getItem(SESSION_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as { isSunlightMode?: boolean };
+        if (typeof parsed.isSunlightMode === 'boolean') return parsed.isSunlightMode;
+      }
+    } catch {
+      // ignore
+    }
+    return true;
+  });
 
-  // Safety interlocks (Transmitter 420 V arming, Stop confirmation, New measurement confirmation)
-  const [isTxArmed, setIsTxArmed] = useState(false);
-  const [showArmTxModal, setShowArmTxModal] = useState(false);
+  // Safety interlocks (Authorizing start only; physical armed/estop/localConfirmed come strictly from hardware status)
+  const [showAuthorizeModal, setShowAuthorizeModal] = useState(false);
   const [showConfirmStopModal, setShowConfirmStopModal] = useState(false);
   const [showNewMeasurementConfirmModal, setShowNewMeasurementConfirmModal] = useState(false);
   const [showRemeasureModal, setShowRemeasureModal] = useState(false);
@@ -83,19 +104,45 @@ export default function App() {
   const [showUtilitiesPopover, setShowUtilitiesPopover] = useState(false);
   const [showManualIpModal, setShowManualIpModal] = useState(false);
   const [manualIpInput, setManualIpInput] = useState('192.168.4.1');
-  const [vbatMinV, setVbatMinV] = useState(11.5);
+  const [vbatMinV, setVbatMinV] = useState<number>(() => {
+    try {
+      const raw = localStorage.getItem(SESSION_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as { vbatMinV?: number };
+        if (typeof parsed.vbatMinV === 'number') return parsed.vbatMinV;
+      }
+    } catch {
+      // ignore
+    }
+    return 11.5;
+  });
   const [spDriftMvMin, setSpDriftMvMin] = useState(0);
   const [avgShotMsDisplay, setAvgShotMsDisplay] = useState(1500);
   const [activeSid, setActiveSid] = useState(0);
   const [lastSeqNum, setLastSeqNum] = useState(0);
+  const [driverCapabilities, setDriverCapabilities] = useState<DriverCapabilities | null>(null);
+
+  // Auth & Simulator Z2D Confirmation Modals
+  const [isAuthReady, setIsAuthReady] = useState(false);
+  const [isSubmittingAuth, setIsSubmittingAuth] = useState(false);
+  const [showAuthTokenModal, setShowAuthTokenModal] = useState(false);
+  const [authTokenInput, setAuthTokenInput] = useState('');
+  const [authErrorMsg, setAuthErrorMsg] = useState<string | null>(null);
+  const [pendingZ2DFilename, setPendingZ2DFilename] = useState<string | null>(null);
+
+  // Spec rev 1.2 Utility Controls
+  const [pgaGain, setPgaGain] = useState<number>(1);
+  const [isCalibrating, setIsCalibrating] = useState(false);
+  const [isSyncingTime, setIsSyncingTime] = useState(false);
+  const [isTogglingSimSwitch, setIsTogglingSimSwitch] = useState(false);
 
   // Advanced Hardware Control & Pre-Flight Gate States
   const [isPreFlightOpen, setIsPreFlightOpen] = useState(false);
   const [preFlightData, setPreFlightData] = useState<PreFlightCheckData | null>(null);
   const [isStormAlertActive, setIsStormAlertActive] = useState(false);
-  const [holdArmProgress, setHoldArmProgress] = useState(0);
-  const [isHoldingArm, setIsHoldingArm] = useState(false);
-  const holdArmIntervalRef = useRef<NodeJS.Timeout | null>(null);
+  const [holdAuthProgress, setHoldAuthProgress] = useState(0);
+  const [isHoldingAuth, setIsHoldingAuth] = useState(false);
+  const holdAuthIntervalRef = useRef<NodeJS.Timeout | null>(null);
   const [countdownSeconds, setCountdownSeconds] = useState<number | null>(null);
   const countdownIntervalRef = useRef<NodeJS.Timeout | null>(null);
 
@@ -108,7 +155,8 @@ export default function App() {
   const [toast, setToast] = useState<{ message: string; type: 'success' | 'warning' | 'info' } | null>(null);
   const prevSpSampleRef = useRef<{ spMv: number; ts: number } | null>(null);
   const wakeLockRef = useRef<{ release: () => Promise<void> } | null>(null);
-  const didAttemptRestoreRef = useRef(false);
+  const audioWakeLockRef = useRef<{ ctx: AudioContext; osc: OscillatorNode } | null>(null);
+  const seenSeqsRef = useRef<Set<string>>(new Set());
 
   const showToast = (message: string, type: 'success' | 'warning' | 'info' = 'info') => {
     setToast({ message, type });
@@ -119,7 +167,18 @@ export default function App() {
 
   const [fieldNotes, setFieldNotes] = useState<FieldNote[]>([]);
 
-  const [soundMuted, setSoundMuted] = useState(false);
+  const [soundMuted, setSoundMuted] = useState<boolean>(() => {
+    try {
+      const raw = localStorage.getItem(SESSION_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as { soundMuted?: boolean };
+        if (typeof parsed.soundMuted === 'boolean') return parsed.soundMuted;
+      }
+    } catch {
+      // ignore
+    }
+    return false;
+  });
 
   useEffect(() => {
     beeper.enabled = !soundMuted;
@@ -138,6 +197,7 @@ export default function App() {
     connected: true,
     connecting: false,
     simulator: true,
+    experimental: false,
     driver: 'SimDriver',
     state: 'IDLE',
     progress: 0,
@@ -150,7 +210,17 @@ export default function App() {
     maxVoltageVp: 420,
     channels: 1,
     temperatureC: 28.4,
+    armed: false,
+    estop: false,
+    localConfirmed: false,
+    sdOk: true,
   });
+
+  // Authoritative hardware interlock states (read-only from instrument telemetry)
+  const isHardwareArmed = Boolean(instrument.armed);
+  const isEstopActive = Boolean(instrument.estop);
+  const isLocalConfirmed = Boolean(instrument.localConfirmed);
+  const isSimMode = Boolean(instrument.simulator || instrument.driver === 'SimDriver');
 
   // Survey session state
   const [isRunning, setIsRunning] = useState(false);
@@ -211,31 +281,63 @@ export default function App() {
 
   const eventSourceRef = useRef<EventSource | null>(null);
 
-  const persistSessionMeta = (sid: number, lastSeq: number, jobName: string) => {
+  // Persist UI preferences + sid ONLY (never lastSeq — gateway journal is single source of truth)
+  const persistPreferencesAndSid = (sid: number, jobName: string) => {
     try {
-      if (sid > 0) {
-        localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify({ sid, lastSeq, jobName, ts: Date.now() }));
-      }
+      localStorage.setItem(
+        SESSION_STORAGE_KEY,
+        JSON.stringify({
+          sid: sid > 0 ? sid : 0,
+          jobName,
+          isSunlightMode,
+          soundMuted,
+          vbatMinV,
+          ts: Date.now(),
+        })
+      );
     } catch {
       // Ignore storage quota / privacy mode errors
     }
   };
 
+  useEffect(() => {
+    persistPreferencesAndSid(activeSid, config.jobName);
+  }, [isSunlightMode, soundMuted, vbatMinV, activeSid, config.jobName]);
+
+  const checkAuthStatus = (res: Response) => {
+    if (res.status === 401) {
+      setIsAuthReady(false);
+      setShowAuthTokenModal(true);
+      setAuthErrorMsg('Sesión requerida. Ingrese el token configurado en ERT_API_TOKEN.');
+      return false;
+    }
+    return true;
+  };
+
   const fetchState = async () => {
     try {
       const [instRes, surveyRes] = await Promise.all([
-        fetch('/api/instrument/status'),
-        fetch('/api/survey/state'),
+        apiFetch('/api/instrument/status'),
+        apiFetch('/api/survey/state'),
       ]);
       const instData = await instRes.json();
-      const surveyData = await surveyRes.json();
 
       if (instData.status === 'ok') {
         setInstrument(instData.instrument);
+        if (instData.driverCapabilities) {
+          setDriverCapabilities(instData.driverCapabilities);
+        }
         if (instData.contactSummary) {
-          setContactSummary((cur: any) => cur ?? instData.contactSummary);
+          setContactSummary(instData.contactSummary);
         }
       }
+
+      if (surveyRes.status === 401) {
+        checkAuthStatus(surveyRes);
+        return;
+      }
+
+      const surveyData = await surveyRes.json();
       if (surveyData.status === 'ok') {
         setIsRunning(surveyData.isRunning);
         setCurrentIndex(surveyData.currentIndex);
@@ -246,34 +348,11 @@ export default function App() {
         setLastBatch(surveyData.lastBatch || []);
         const sidNum = Number(surveyData.sid || 0);
         const seqNum = Number(surveyData.lastSeq ?? surveyData.currentIndex ?? 0);
+        if (sidNum !== activeSid) {
+          seenSeqsRef.current.clear();
+        }
         setActiveSid(sidNum);
         setLastSeqNum(seqNum);
-        if (sidNum > 0) {
-          persistSessionMeta(sidNum, seqNum, surveyData.config?.jobName || 'LINEA');
-        }
-
-        if (!didAttemptRestoreRef.current) {
-          didAttemptRestoreRef.current = true;
-          try {
-            const rawSaved = localStorage.getItem(SESSION_STORAGE_KEY);
-            if (rawSaved) {
-              const saved = JSON.parse(rawSaved) as { sid?: number; lastSeq?: number };
-              if (saved.sid && saved.sid > 0 && sidNum === saved.sid && (surveyData.isRunning || instData.instrument?.state === 'OFFLINE_BUFFERING')) {
-                const resyncRes = await fetch('/api/survey/resync', {
-                  method: 'POST',
-                  headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify({ sid: saved.sid, lastSeq: saved.lastSeq ?? seqNum }),
-                });
-                const resyncData = await resyncRes.json();
-                if (resyncData.status === 'ok') {
-                  showToast(`Sesión restaurada (SID ${saved.sid} · seq ${resyncData.lastSeq ?? seqNum}).`, 'info');
-                }
-              }
-            }
-          } catch {
-            // Ignore malformed localStorage entry
-          }
-        }
       }
     } catch (e) {
       console.error(e);
@@ -281,19 +360,62 @@ export default function App() {
   };
 
   useEffect(() => {
+    bootstrapAuthSession()
+      .then(({ authenticated, tokenRequired }) => {
+        if (authenticated) {
+          setIsAuthReady(true);
+        } else if (tokenRequired) {
+          setShowAuthTokenModal(true);
+        }
+      })
+      .catch(() => {
+        setShowAuthTokenModal(true);
+      });
+
+    const interval = setInterval(() => {
+      apiFetch('/api/instrument/status')
+        .then((r) => r.json())
+        .then((d) => {
+          if (d.status === 'ok') {
+            setInstrument(d.instrument);
+            if (d.driverCapabilities) setDriverCapabilities(d.driverCapabilities);
+          }
+        })
+        .catch(() => {});
+    }, 5000);
+
+    return () => {
+      clearInterval(interval);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!isAuthReady) return;
+
     fetchState();
 
-    const es = new EventSource('/api/survey/events');
+    // EventSource authenticates via HttpOnly; SameSite=Strict cookie issued by POST /api/login (no ?token= in URL)
+    const es = new EventSource('/api/survey/events', { withCredentials: true });
     eventSourceRef.current = es;
 
     es.addEventListener('connected', () => {
-      // Re-sincroniza el estado completo desde el gateway (fuente de verdad en disco) tras suspensión/reconexión SSE
+      // Gateway journal on disk is the single source of truth; hydrate snapshot on connect/reconnect
       fetchState();
     });
 
     es.addEventListener('shot_update', (e: MessageEvent) => {
       try {
         const data = JSON.parse(e.data);
+        const sidNum = Number(data.sid || 0);
+        const seqNum = Number(data.seq ?? data.lastSeq ?? data.currentIndex ?? 0);
+        if (sidNum > 0 && seqNum > 0) {
+          const dedupeKey = `${sidNum}:${seqNum}`;
+          if (seenSeqsRef.current.has(dedupeKey)) {
+            return;
+          }
+          seenSeqsRef.current.add(dedupeKey);
+        }
+
         const now = Date.now();
         const delta = now - lastReadingAtRef.current;
         if (!data.replay && delta > 150 && delta < 30000) {
@@ -308,12 +430,9 @@ export default function App() {
         setTotalPoints(data.totalPoints);
         setActiveElectrodes(data.activeElectrodes || { tx: [], rx: [] });
         setLastBatch(data.batch || []);
-        const sidNum = Number(data.sid || 0);
-        const seqNum = Number(data.lastSeq ?? data.seq ?? data.currentIndex ?? 0);
         if (sidNum > 0) {
           setActiveSid(sidNum);
-          setLastSeqNum(seqNum);
-          persistSessionMeta(sidNum, seqNum, config.jobName);
+          setLastSeqNum(Number(data.lastSeq ?? seqNum));
         }
         if (data.batch) {
           if (!data.replay) {
@@ -351,9 +470,9 @@ export default function App() {
       try {
         const data = JSON.parse(e.data);
         if (typeof data.sid === 'number' && data.sid > 0) {
+          seenSeqsRef.current.clear();
           setActiveSid(data.sid);
           setLastSeqNum(Number(data.lastSeq ?? 0));
-          persistSessionMeta(data.sid, Number(data.lastSeq ?? 0), config.jobName);
         }
       } catch {
         // ignore
@@ -387,7 +506,6 @@ export default function App() {
         // ignore non-JSON payload
       }
       setIsRunning(false);
-      setIsTxArmed(false);
       beeper.playCompletionChirp();
       fetchState();
       setIsFinalizedModalOpen(true);
@@ -419,9 +537,6 @@ export default function App() {
           }
           prevSpSampleRef.current = { spMv: data.spMv, ts: nowTs };
         }
-        if (data.estop === true || data.armed === false) {
-          setIsTxArmed(false);
-        }
       } catch (err) {
         console.error(err);
       }
@@ -434,10 +549,21 @@ export default function App() {
         switch (code) {
           case 'E_NOT_ARMED':
             beeper.playWarningBuzz();
-            setIsTxArmed(false);
             setIsRunning(false);
-            setShowArmTxModal(true);
-            showToast('E_NOT_ARMED: Equipo sin armado físico. Ejecute armado de TX.', 'warning');
+            setInstrument((prev) => ({ ...prev, armed: false, vbusV: 0 }));
+            showToast('E_NOT_ARMED: Transmisor sin armado físico (ENABLE TX en OFF).', 'warning');
+            break;
+          case 'E_ESTOP':
+            beeper.playWarningBuzz();
+            setIsRunning(false);
+            setInstrument((prev) => ({ ...prev, estop: true, armed: false, localConfirmed: false, vbusV: 0, state: 'IDLE' }));
+            showToast('E_ESTOP: Pulsador físico E-STOP activado; gate-drivers cortados a 0 V.', 'warning');
+            break;
+          case 'E_LOCAL_CONFIRM':
+            beeper.playWarningBuzz();
+            setIsRunning(false);
+            setInstrument((prev) => ({ ...prev, localConfirmed: false, state: 'IDLE' }));
+            showToast('E_LOCAL_CONFIRM: Corriente > 50 mA requiere confirmación física local en el equipo (M-05).', 'warning');
             break;
           case 'E_SAT_CURRENT':
             beeper.playSaturationTone();
@@ -445,12 +571,11 @@ export default function App() {
             break;
           case 'E_ADC_CLIP':
             beeper.playSaturationTone();
-            showToast('E_ADC_CLIP: Saturación > 4.75 V (95 % FSR). Reduzca I máx o ganancia.', 'warning');
+            showToast('E_ADC_CLIP: Saturación > 4.75 V (95 % FSR). Reduzca I máx o ganancia PGA.', 'warning');
             break;
           case 'E_ADC_DRDY':
             beeper.playWarningBuzz();
             setIsRunning(false);
-            setIsTxArmed(false);
             showToast('E_ADC_DRDY: Timeout de conversión tras 1 reintento; secuencia abortada.', 'warning');
             break;
           case 'E_LINK':
@@ -466,7 +591,6 @@ export default function App() {
           case 'E_SD':
             beeper.playWarningBuzz();
             setIsRunning(false);
-            setIsTxArmed(false);
             setInstrument((prev) => ({ ...prev, sdOk: false, state: 'IDLE', armed: false }));
             showToast('E_SD: Falla de microSD detectada; secuencia detenida por seguridad.', 'warning');
             break;
@@ -486,26 +610,21 @@ export default function App() {
       try {
         const summary = JSON.parse(e.data);
         setContactSummary(summary);
-        if (summary.over10k > 0) beeper.playWarningBuzz();
+        if ((summary?.badLoops?.length ?? 0) > 0 || (summary?.criticalCount ?? 0) > 0) {
+          beeper.playWarningBuzz();
+        }
       } catch (err) {
         console.error(err);
       }
     });
 
-    const interval = setInterval(() => {
-      fetch('/api/instrument/status')
-        .then((r) => r.json())
-        .then((d) => {
-          if (d.status === 'ok') setInstrument(d.instrument);
-        })
-        .catch(() => {});
-    }, 5000);
-
     return () => {
-      clearInterval(interval);
       es.close();
+      if (eventSourceRef.current === es) {
+        eventSourceRef.current = null;
+      }
     };
-  }, []);
+  }, [isAuthReady]);
 
   // Watchdog de UI: sin reading en max(3 × t_lectura media, 30 s) ⇒ aviso, sin abortar
   useEffect(() => {
@@ -536,21 +655,56 @@ export default function App() {
     return () => clearInterval(watchdogTimer);
   }, [isRunning]);
 
-  // Wake Lock API (§3.4): mantiene pantalla activa mientras se está MIDIENDO
+  // Wake Lock API (§3.4) + silent 1 Hz WebAudio fallback on non-HTTPS LAN
   useEffect(() => {
     let active = true;
-    const acquireWakeLock = async () => {
+    const startAudioFallback = () => {
+      if (audioWakeLockRef.current) return;
       try {
-        const nav = navigator as Navigator & {
-          wakeLock?: { request: (type: 'screen') => Promise<{ release: () => Promise<void> }> };
-        };
-        if (isRunning && nav.wakeLock && active) {
-          wakeLockRef.current = await nav.wakeLock.request('screen');
-        }
+        const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+        if (!AudioCtx) return;
+        const ctx = new AudioCtx();
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.frequency.value = 1;
+        gain.gain.value = 0.0001;
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start();
+        audioWakeLockRef.current = { ctx, osc };
       } catch {
-        // Ignore on unsupported environments
+        // Ignore if autoplay prevented
       }
     };
+
+    const stopAudioFallback = () => {
+      if (audioWakeLockRef.current) {
+        try {
+          audioWakeLockRef.current.osc.stop();
+          audioWakeLockRef.current.ctx.close().catch(() => {});
+        } catch {
+          // ignore
+        }
+        audioWakeLockRef.current = null;
+      }
+    };
+
+    const acquireWakeLock = async () => {
+      if (!isRunning || !active) return;
+      const nav = navigator as Navigator & {
+        wakeLock?: { request: (type: 'screen') => Promise<{ release: () => Promise<void> }> };
+      };
+      if (nav.wakeLock && window.isSecureContext) {
+        try {
+          wakeLockRef.current = await nav.wakeLock.request('screen');
+          return;
+        } catch {
+          // Fall back to silent keepalive
+        }
+      }
+      startAudioFallback();
+    };
+
     const releaseWakeLock = async () => {
       try {
         if (wakeLockRef.current) {
@@ -560,6 +714,7 @@ export default function App() {
       } catch {
         // Ignore
       }
+      stopAudioFallback();
     };
 
     if (isRunning) {
@@ -583,11 +738,12 @@ export default function App() {
 
   const connectWithHost = async (hostToUse?: string) => {
     try {
-      const res = await fetch('/api/instrument/connect', {
+      const res = await apiFetch('/api/instrument/connect', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action: 'connect', ...(hostToUse ? { host: hostToUse } : {}) }),
       });
+      if (!checkAuthStatus(res)) return false;
       const data = await res.json();
       if (data.status === 'ok') {
         setInstrument((prev) => ({
@@ -598,7 +754,7 @@ export default function App() {
           host: data.host ?? prev.host,
         }));
         if (activeSid > 0) {
-          await fetch('/api/survey/resync', {
+          await apiFetch('/api/survey/resync', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ sid: activeSid, lastSeq: lastSeqNum }),
@@ -623,11 +779,12 @@ export default function App() {
       return;
     }
     try {
-      const res = await fetch('/api/instrument/connect', {
+      const res = await apiFetch('/api/instrument/connect', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action: 'disconnect' }),
       });
+      if (!checkAuthStatus(res)) return;
       const data = await res.json();
       if (data.status === 'ok') {
         setInstrument((prev) => ({ ...prev, connected: false }));
@@ -640,13 +797,17 @@ export default function App() {
 
   const handleStartSurvey = async () => {
     try {
-      const res = await fetch('/api/survey/start', { method: 'POST' });
+      const res = await apiFetch('/api/survey/start', { method: 'POST' });
+      if (!checkAuthStatus(res)) return;
       const data = await res.json();
       if (data.status === 'ok') {
         setIsRunning(true);
-        setIsTxArmed(true);
         beeper.playShotBeep();
-        showToast('✓ Adquisición iniciada con Tx Armado (420 V / 84 W máx).', 'info');
+        showToast('✓ Adquisición iniciada con armado físico verificado.', 'info');
+        fetchState();
+      } else if (data.error_code === 'E_NOT_ARMED' || data.error_code === 'E_ESTOP' || data.error_code === 'E_LOCAL_CONFIRM') {
+        beeper.playWarningBuzz();
+        showToast(data.error, 'warning');
         fetchState();
       } else if (data.error) {
         showToast(`Aviso: ${data.error}`, 'warning');
@@ -657,23 +818,17 @@ export default function App() {
     }
   };
 
+  const dynThresholds = computeDynamicContactThresholds(
+    instrument.vbusV && instrument.vbusV > 0 ? instrument.vbusV : 420,
+    config.maxCurrent ?? 200
+  );
+  const acceptableLoopKohm = contactSummary?.acceptableKohm ?? dynThresholds.acceptableKohm;
+
   const isQcPassed = Boolean(
     contactSummary &&
-    (
-      Array.isArray(contactSummary.badElectrodes)
-        ? contactSummary.badElectrodes.length === 0
-        : true
-    ) &&
-    (
-      typeof contactSummary.over5k === 'number'
-        ? contactSummary.over5k === 0
-        : true
-    ) &&
-    (
-      typeof contactSummary.criticalCount === 'number'
-        ? contactSummary.criticalCount === 0
-        : true
-    )
+    (Array.isArray(contactSummary.badLoops) ? contactSummary.badLoops.length === 0 : true) &&
+    (Array.isArray(contactSummary.badElectrodes) ? contactSummary.badElectrodes.length === 0 : true) &&
+    (typeof contactSummary.criticalCount === 'number' ? contactSummary.criticalCount === 0 : true)
   );
 
   const handleEmergencyStop = async () => {
@@ -682,37 +837,136 @@ export default function App() {
       countdownIntervalRef.current = null;
     }
     setCountdownSeconds(null);
-    cancelHoldArm();
-    setShowArmTxModal(false);
+    cancelHoldAuthorize();
+    setShowAuthorizeModal(false);
 
     try {
-      await fetch('/api/instrument/emergency-stop', { method: 'POST' });
+      const res = await apiFetch('/api/instrument/emergency-stop', { method: 'POST' });
+      checkAuthStatus(res);
     } catch (e) {
       console.error(e);
     }
 
     setIsRunning(false);
-    setIsTxArmed(false);
     beeper.playWarningBuzz();
-    showToast('🛑 PARADA DE EMERGENCIA: Transmisor desarmado inmediatamente a 0 V.', 'warning');
+    showToast('🛑 ABORTADO (sw): Parada enviada por software (0 V). Corte definitivo recae en el pulsador físico E-STOP.', 'warning');
     fetchState();
   };
 
   const handleToggleStormAlert = async () => {
     if (!isStormAlertActive) {
       try {
-        await fetch('/api/instrument/storm-alert', { method: 'POST' });
+        const res = await apiFetch('/api/instrument/storm-alert', { method: 'POST' });
+        if (!checkAuthStatus(res)) return;
       } catch (e) {
         console.error(e);
       }
       setIsRunning(false);
-      setIsTxArmed(false);
       setIsStormAlertActive(true);
       beeper.playWarningBuzz();
       showToast('⚡ ALERTA DE TORMENTA: Transmisor desconectado y picas a tierra de seguridad.', 'warning');
     } else {
       setIsStormAlertActive(false);
       showToast('Alerta de tormenta desactivada. Línea reconectada.', 'info');
+    }
+  };
+
+  const handleToggleSimPhysical = async (patch: { armed?: boolean; estop?: boolean; localConfirmed?: boolean }) => {
+    if (!isSimMode || isTogglingSimSwitch) return;
+    setIsTogglingSimSwitch(true);
+    try {
+      const res = await apiFetch('/api/instrument/sim-physical', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch),
+      });
+      if (!checkAuthStatus(res)) return;
+      const data = await res.json();
+      if (data.status === 'ok') {
+        setInstrument((prev) => ({
+          ...prev,
+          armed: data.armed,
+          estop: data.estop,
+          localConfirmed: data.localConfirmed,
+          vbusV: data.vbusV,
+        }));
+      } else if (data.error) {
+        showToast(data.error, 'warning');
+      }
+    } catch (e) {
+      console.error(e);
+    } finally {
+      setIsTogglingSimSwitch(false);
+    }
+  };
+
+  const handleChangeGain = async (nextGain: number) => {
+    setPgaGain(nextGain);
+    try {
+      const res = await apiFetch('/api/instrument/gain', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ gain: nextGain }),
+      });
+      if (!checkAuthStatus(res)) return;
+      const data = await res.json();
+      if (data.status === 'ok') {
+        showToast(`✓ Ganancia RX PGA ajustada a ×${nextGain}.`, 'success');
+      } else if (data.error) {
+        showToast(data.error, 'warning');
+      }
+    } catch (e) {
+      console.error(e);
+    }
+  };
+
+  const handleCalibrateResistor = async () => {
+    setIsCalibrating(true);
+    try {
+      const res = await apiFetch('/api/instrument/calibrate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ resistorOhm: 100 }),
+      });
+      if (!checkAuthStatus(res)) return;
+      const data = await res.json();
+      if (data.status === 'ok' && data.calibration) {
+        const cal = data.calibration as CalibrationResult;
+        setInstrument((prev) => ({ ...prev, lastCalibration: cal }));
+        showToast(
+          `${cal.passed ? '✓ PASS' : '✗ FAIL'} Calibración 100 Ω E96: medido ${cal.measuredOhm} Ω (err ${cal.errorPct}%).`,
+          cal.passed ? 'success' : 'warning'
+        );
+      } else if (data.error) {
+        showToast(data.error, 'warning');
+      }
+    } catch (e) {
+      console.error(e);
+    } finally {
+      setIsCalibrating(false);
+    }
+  };
+
+  const handleSyncUtcTime = async () => {
+    setIsSyncingTime(true);
+    try {
+      const utcMs = Date.now();
+      const res = await apiFetch('/api/instrument/time', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ utcMs }),
+      });
+      if (!checkAuthStatus(res)) return;
+      const data = await res.json();
+      if (data.status === 'ok') {
+        showToast('✓ Reloj UTC sincronizado con el equipo (SET_TIME).', 'success');
+      } else if (data.error) {
+        showToast(data.error, 'warning');
+      }
+    } catch (e) {
+      console.error(e);
+    } finally {
+      setIsSyncingTime(false);
     }
   };
 
@@ -726,14 +980,14 @@ export default function App() {
       showToast('E_SD: microSD no disponible; inicio bloqueado por seguridad.', 'warning');
       return;
     }
-    if (instrument.estop === true) {
+    if (isEstopActive) {
       beeper.playWarningBuzz();
-      showToast('E-STOP físico activo: libere el pulsador antes de armar el transmisor.', 'warning');
+      showToast('E_ESTOP: Pulsador físico E-STOP activo; libere el pulsador antes de continuar.', 'warning');
       return;
     }
 
     try {
-      const res = await fetch('/api/instrument/preflight-check');
+      const res = await fetch(`/api/instrument/preflight-check?vbatMinV=${encodeURIComponent(vbatMinV)}`);
       const data: PreFlightCheckData = await res.json();
       setPreFlightData(data);
 
@@ -746,7 +1000,7 @@ export default function App() {
       console.error(e);
       if (!isQcPassed) {
         showToast(
-          'Inyección bloqueada por seguridad: Se requiere verificación de contacto de electrodos (QC Picas < 5.0 kΩ) antes de armar el transmisor.',
+          `Inyección bloqueada: Requiere verificación de lazo C1–C2 (≤ ${acceptableLoopKohm} kΩ).`,
           'warning'
         );
         setActiveTab('contact');
@@ -754,51 +1008,62 @@ export default function App() {
       }
     }
 
-    if (!isTxArmed) {
-      setShowArmTxModal(true);
+    if (!isHardwareArmed) {
+      beeper.playWarningBuzz();
+      showToast('E_NOT_ARMED: Active el interruptor físico ENABLE TX en el equipo antes de autorizar inicio.', 'warning');
       return;
     }
-    handleStartSurvey();
+    if ((config.maxCurrent ?? 200) > 50 && !isLocalConfirmed) {
+      beeper.playWarningBuzz();
+      showToast(`E_LOCAL_CONFIRM: I_set = ${config.maxCurrent ?? 200} mA (> 50 mA) requiere confirmación local en equipo.`, 'warning');
+      return;
+    }
+
+    setShowAuthorizeModal(true);
   };
 
-  const startHoldArm = () => {
-    if (isTxArmed) {
-      disarmTx();
+  const startHoldAuthorize = () => {
+    if (!isHardwareArmed || isEstopActive) {
       return;
     }
-    setIsHoldingArm(true);
-    setHoldArmProgress(0);
+    setIsHoldingAuth(true);
+    setHoldAuthProgress(0);
     const start = Date.now();
-    const duration = 1800; // 1.8 seconds hold to prevent accidental arming
+    const duration = 1800; // 1.8 s hold to prevent accidental start authorization
 
-    holdArmIntervalRef.current = setInterval(() => {
+    holdAuthIntervalRef.current = setInterval(() => {
       const elapsed = Date.now() - start;
       const progress = Math.min(100, Math.round((elapsed / duration) * 100));
-      setHoldArmProgress(progress);
+      setHoldAuthProgress(progress);
 
       if (progress >= 100) {
-        if (holdArmIntervalRef.current) {
-          clearInterval(holdArmIntervalRef.current);
-          holdArmIntervalRef.current = null;
+        if (holdAuthIntervalRef.current) {
+          clearInterval(holdAuthIntervalRef.current);
+          holdAuthIntervalRef.current = null;
         }
-        setIsHoldingArm(false);
-        setHoldArmProgress(0);
-        setShowArmTxModal(false);
-        startArmCountdown();
+        setIsHoldingAuth(false);
+        setHoldAuthProgress(0);
+        setShowAuthorizeModal(false);
+        startAuthorizationCountdown();
       }
     }, 40);
   };
 
-  const cancelHoldArm = () => {
-    if (holdArmIntervalRef.current) {
-      clearInterval(holdArmIntervalRef.current);
-      holdArmIntervalRef.current = null;
+  const cancelHoldAuthorize = () => {
+    if (holdAuthIntervalRef.current) {
+      clearInterval(holdAuthIntervalRef.current);
+      holdAuthIntervalRef.current = null;
     }
-    setIsHoldingArm(false);
-    setHoldArmProgress(0);
+    setIsHoldingAuth(false);
+    setHoldAuthProgress(0);
   };
 
-  const startArmCountdown = () => {
+  const startAuthorizationCountdown = () => {
+    if (!isHardwareArmed || isEstopActive) {
+      beeper.playWarningBuzz();
+      showToast('E_NOT_ARMED: Hardware desarmado; no es posible autorizar el inicio.', 'warning');
+      return;
+    }
     setCountdownSeconds(3);
     beeper.playShotBeep();
 
@@ -814,7 +1079,6 @@ export default function App() {
           countdownIntervalRef.current = null;
         }
         setCountdownSeconds(null);
-        setIsTxArmed(true);
         beeper.playCompletionChirp();
         handleStartSurvey();
       }
@@ -827,34 +1091,14 @@ export default function App() {
       countdownIntervalRef.current = null;
     }
     setCountdownSeconds(null);
-    showToast('Armado de transmisor cancelado por el operador.', 'info');
+    showToast('Autorización de inicio cancelada por el operador.', 'info');
   };
 
-  const handleArmAndStart = () => {
-    setShowArmTxModal(false);
-    startArmCountdown();
+  const handleAuthorizeAndStart = () => {
+    setShowAuthorizeModal(false);
+    startAuthorizationCountdown();
   };
 
-  const disarmTx = () => {
-    setIsTxArmed(false);
-    if (isRunning) {
-      handlePauseSurvey();
-    }
-    showToast('Transmisor desarmado y puesto en modo seguro (0 V).', 'info');
-  };
-
-  const handlePauseSurvey = async () => {
-    try {
-      const res = await fetch('/api/survey/pause', { method: 'POST' });
-      const data = await res.json();
-      if (data.status === 'ok') {
-        setIsRunning(false);
-        showToast('Adquisición en pausa.', 'info');
-      }
-    } catch (e) {
-      console.error(e);
-    }
-  };
 
   const requestStopSurvey = () => {
     if (isRunning || (currentIndex > 0 && currentIndex < totalPoints)) {
@@ -867,16 +1111,15 @@ export default function App() {
   const executeStopSurvey = async () => {
     setShowConfirmStopModal(false);
     await handleStopSurvey();
-    setIsTxArmed(false);
   };
 
   const handleStopSurvey = async () => {
     try {
-      const res = await fetch('/api/survey/stop', { method: 'POST' });
+      const res = await apiFetch('/api/survey/stop', { method: 'POST' });
+      if (!checkAuthStatus(res)) return;
       const data = await res.json();
       if (data.status === 'ok') {
         setIsRunning(false);
-        setIsTxArmed(false);
         if (data.filename) setLastSavedFilename(data.filename);
         beeper.playCompletionChirp();
         await fetchState();
@@ -894,12 +1137,15 @@ export default function App() {
 
   const handleStepSurvey = async () => {
     try {
-      const res = await fetch('/api/survey/step', { method: 'POST' });
+      const res = await apiFetch('/api/survey/step', { method: 'POST' });
+      if (!checkAuthStatus(res)) return;
       const data = await res.json();
       if (data.status === 'ok') {
         beeper.playShotBeep();
-        showToast(`Disparo individual completado (+1 lectura V+I).`, 'info');
+        showToast('Disparo individual completado (+1 lectura V+I).', 'info');
         fetchState();
+      } else if (data.error) {
+        showToast(data.error, 'warning');
       }
     } catch (e) {
       console.error(e);
@@ -910,11 +1156,12 @@ export default function App() {
     const thresh = customThreshold ?? remeasureThreshold;
     try {
       showToast(`Ejecutando remedición (restacking) para puntos con error > ${thresh}%...`, 'info');
-      const res = await fetch('/api/survey/remeasure', {
+      const res = await apiFetch('/api/survey/remeasure', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ threshold: thresh }),
       });
+      if (!checkAuthStatus(res)) return;
       const data = await res.json();
       if (data.status === 'ok') {
         beeper.playShotBeep();
@@ -930,6 +1177,8 @@ export default function App() {
             'info'
           );
         }
+      } else if (data.error) {
+        showToast(data.error, 'warning');
       }
     } catch (e) {
       console.error(e);
@@ -940,21 +1189,17 @@ export default function App() {
   const handleResetSurvey = async () => {
     setShowNewMeasurementConfirmModal(false);
     try {
-      const res = await fetch('/api/survey/reset', { method: 'POST' });
+      const res = await apiFetch('/api/survey/reset', { method: 'POST' });
+      if (!checkAuthStatus(res)) return;
       const data = await res.json();
       if (data.status === 'ok') {
         setCurrentIndex(0);
         setTotalPoints(data.totalPoints);
         setIsRunning(false);
-        setIsTxArmed(false);
         setLastSavedFilename(null);
+        seenSeqsRef.current.clear();
         setActiveSid(0);
         setLastSeqNum(0);
-        try {
-          localStorage.removeItem(SESSION_STORAGE_KEY);
-        } catch {
-          // ignore
-        }
         showToast('Línea reiniciada para nueva medición.', 'info');
         await fetchState();
       }
@@ -962,6 +1207,18 @@ export default function App() {
       console.error(e);
       showToast('Error al reiniciar la secuencia en el equipo.', 'warning');
     }
+  };
+
+  const executeZ2DDownload = (targetFilename: string) => {
+    const x0Param = config.x0OffsetM ? `&x0=${encodeURIComponent(config.x0OffsetM)}` : '';
+    const url = `/api/files/${encodeURIComponent(targetFilename)}/export?format=z2d${x0Param}`;
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `${targetFilename.replace(/\.[^.]+$/, '')}.z2d`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    showToast(`Exportando ${targetFilename.replace(/\.[^.]+$/, '')}.z2d...`, 'success');
   };
 
   const handleDirectExportZ2D = async () => {
@@ -982,25 +1239,26 @@ export default function App() {
       setActiveTab('files');
       return;
     }
-    const x0Param = config.x0OffsetM ? `&x0=${encodeURIComponent(config.x0OffsetM)}` : '';
-    const url = `/api/files/${encodeURIComponent(targetFilename)}/export?format=z2d${x0Param}`;
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = `${targetFilename.replace(/\.[^.]+$/, '')}.z2d`;
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    showToast(`Exportando ${targetFilename.replace(/\.[^.]+$/, '')}.z2d...`, 'success');
+    if (isSimMode || targetFilename.startsWith('SIM-')) {
+      setPendingZ2DFilename(targetFilename);
+      return;
+    }
+    executeZ2DDownload(targetFilename);
   };
 
   const handleRunContactTest = async () => {
     setIsLoadingContact(true);
     try {
-      const res = await fetch('/api/instrument/contact-test', { method: 'POST' });
+      const res = await apiFetch('/api/instrument/contact-test', { method: 'POST' });
+      if (!checkAuthStatus(res)) return;
       const data = await res.json();
       if (data.status === 'ok') {
-        setContactSummary(data.summary);
-        if (data.summary.over10k > 0) beeper.playWarningBuzz();
+        if (data.summary) setContactSummary(data.summary);
+        if ((data.summary?.badLoops?.length ?? 0) > 0 || (data.summary?.criticalCount ?? 0) > 0) {
+          beeper.playWarningBuzz();
+        }
+      } else if (data.error) {
+        showToast(data.error, 'warning');
       }
     } catch (e) {
       console.error(e);
@@ -1011,15 +1269,19 @@ export default function App() {
 
   const handleSaveConfig = async (newCfg: SequenceConfig & { jobName: string }) => {
     try {
-      const res = await fetch('/api/survey/config', {
+      const res = await apiFetch('/api/survey/config', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(newCfg),
       });
+      if (!checkAuthStatus(res)) return;
       const data = await res.json();
       if (data.status === 'ok') {
         setConfig(data.config);
+        if (data.driverCapabilities) setDriverCapabilities(data.driverCapabilities);
         fetchState();
+      } else if (data.error) {
+        showToast(data.error, 'warning');
       }
     } catch (e) {
       console.error(e);
@@ -1135,16 +1397,16 @@ export default function App() {
           </div>
         </div>
 
-        {/* Right Controls: Single E-STOP + Sunlight/Night + Tools Popover */}
+        {/* Right Controls: ABORTAR (sw) + Sunlight/Night + Tools Popover */}
         <div className="flex items-center gap-2 text-sm font-mono shrink-0">
           <button
             type="button"
             onClick={handleEmergencyStop}
             className="min-h-[48px] px-3.5 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white font-black text-sm flex items-center gap-1.5 border-2 border-red-900 dark:border-red-300 shadow cursor-pointer shrink-0"
-            title="PARADA DE EMERGENCIA INMEDIATA: Desarma el transmisor (0 V)"
+            title="ABORTAR (sw): Envía parada inmediata a 0 V. El corte físico definitivo recae en el pulsador E-STOP del equipo."
           >
             <AlertOctagon className="w-4 h-4 fill-current shrink-0" />
-            <span>E-STOP</span>
+            <span>ABORTAR (sw)</span>
           </button>
 
           <button
@@ -1185,7 +1447,7 @@ export default function App() {
 
             {showUtilitiesPopover && (
               <div
-                className={`absolute right-0 top-[calc(100%+6px)] w-72 rounded-2xl border p-3 shadow-2xl z-50 flex flex-col gap-2 font-mono text-sm ${
+                className={`absolute right-0 top-[calc(100%+6px)] w-80 max-h-[80vh] overflow-y-auto rounded-2xl border p-3 shadow-2xl z-50 flex flex-col gap-2 font-mono text-sm ${
                   isSunlightMode ? 'bg-white border-black text-black' : 'bg-[#0b1322] border-[#294369] text-white'
                 }`}
               >
@@ -1205,7 +1467,7 @@ export default function App() {
                   onClick={async () => {
                     setShowUtilitiesPopover(false);
                     try {
-                      const res = await fetch('/api/instrument/preflight-check');
+                      const res = await fetch(`/api/instrument/preflight-check?vbatMinV=${encodeURIComponent(vbatMinV)}`);
                       const data = await res.json();
                       setPreFlightData(data);
                     } catch (e) {
@@ -1219,9 +1481,76 @@ export default function App() {
                 >
                   <span className="flex items-center gap-2">
                     <ShieldCheck className="w-4 h-4" />
-                    Pre-Vuelo (3 puntos)
+                    Pre-Vuelo (7 puntos)
                   </span>
                 </button>
+
+                {driverCapabilities?.setGain && (
+                  <div className={`p-2.5 rounded-xl border flex flex-col gap-1.5 ${isSunlightMode ? 'bg-slate-50 border-black' : 'bg-[#0e192b] border-[#243958]'}`}>
+                    <div className="flex items-center justify-between text-xs font-bold">
+                      <span className="flex items-center gap-1.5">
+                        <Gauge className="w-3.5 h-3.5" />
+                        Ganancia PGA RX (SET_GAIN)
+                      </span>
+                      <span>×{pgaGain}</span>
+                    </div>
+                    <div className="grid grid-cols-5 gap-1">
+                      {[1, 2, 4, 8, 16].map((g) => (
+                        <button
+                          key={g}
+                          type="button"
+                          onClick={() => handleChangeGain(g)}
+                          className={`min-h-[38px] rounded-lg border text-xs font-black cursor-pointer ${
+                            pgaGain === g
+                              ? 'bg-emerald-600 text-white border-black'
+                              : isSunlightMode
+                              ? 'bg-white border-black text-black hover:bg-slate-200'
+                              : 'bg-[#08101c] border-slate-700 text-slate-300 hover:border-slate-500'
+                          }`}
+                        >
+                          ×{g}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {driverCapabilities?.calibrate && (
+                  <button
+                    type="button"
+                    onClick={handleCalibrateResistor}
+                    disabled={isCalibrating}
+                    className={`min-h-[48px] px-3 py-2 rounded-xl border font-bold flex items-center justify-between cursor-pointer disabled:opacity-60 ${
+                      isSunlightMode ? 'bg-slate-100 border-black text-black' : 'bg-[#101c2f] border-emerald-500/40 text-emerald-200'
+                    }`}
+                  >
+                    <span className="flex items-center gap-2 text-xs">
+                      <Check className="w-4 h-4" />
+                      {isCalibrating ? 'Calibrando 100 Ω...' : 'Calibrar Patrón 100 Ω E96'}
+                    </span>
+                    {instrument.lastCalibration && (
+                      <span className={`text-[10px] px-1.5 py-0.5 rounded font-black ${instrument.lastCalibration.passed ? 'bg-emerald-500 text-black' : 'bg-rose-500 text-white'}`}>
+                        {instrument.lastCalibration.measuredOhm} Ω
+                      </span>
+                    )}
+                  </button>
+                )}
+
+                {driverCapabilities?.setTime && (
+                  <button
+                    type="button"
+                    onClick={handleSyncUtcTime}
+                    disabled={isSyncingTime}
+                    className={`min-h-[48px] px-3 py-2 rounded-xl border font-bold flex items-center justify-between cursor-pointer disabled:opacity-60 ${
+                      isSunlightMode ? 'bg-slate-100 border-black text-black' : 'bg-[#101b2c] border-slate-700 text-slate-100'
+                    }`}
+                  >
+                    <span className="flex items-center gap-2 text-xs">
+                      <Clock className="w-4 h-4" />
+                      {isSyncingTime ? 'Sincronizando UTC...' : 'Sincronizar Reloj UTC (SET_TIME)'}
+                    </span>
+                  </button>
+                )}
 
                 <button
                   type="button"
@@ -1271,7 +1600,7 @@ export default function App() {
                 >
                   <span className="flex items-center gap-2">
                     <ShieldCheck className="w-4 h-4" />
-                    Reporte QC
+                    Reporte de Campo
                   </span>
                 </button>
 
@@ -1305,26 +1634,104 @@ export default function App() {
                     IP Manual ({instrument.ip})
                   </span>
                 </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowUtilitiesPopover(false);
+                    setShowAuthTokenModal(true);
+                  }}
+                  className={`min-h-[48px] px-3 py-2 rounded-xl border font-bold flex items-center justify-between cursor-pointer ${
+                    isSunlightMode ? 'bg-slate-100 border-black text-black' : 'bg-[#101b2c] border-slate-700 text-slate-100'
+                  }`}
+                >
+                  <span className="flex items-center gap-2">
+                    <KeyRound className="w-4 h-4" />
+                    Token Bearer API
+                  </span>
+                </button>
               </div>
             )}
           </div>
         </div>
       </header>
 
-      {/* Permanent Simulator Banner when SimDriver is active */}
-      {(instrument.simulator || instrument.driver === 'SimDriver') && (
+      {/* Permanent Simulator Banner + Simulated Hardware Switches when SimDriver is active */}
+      {isSimMode && (
         <div
-          className={`px-3 py-1.5 text-sm font-mono font-bold flex items-center justify-between border-b shrink-0 z-30 ${
+          className={`px-3 py-1.5 text-xs sm:text-sm font-mono font-bold flex flex-wrap items-center justify-between gap-2 border-b shrink-0 z-30 ${
             isSunlightMode
               ? 'bg-amber-300 text-black border-black'
-              : 'bg-amber-950/80 text-amber-200 border-amber-500/50'
+              : 'bg-amber-950/90 text-amber-200 border-amber-500/60'
           }`}
           role="status"
         >
-          <span>SIMULADOR · Driver: {instrument.driver || 'SimDriver'} · Datos sintéticos de prueba</span>
-          <span className="px-2 py-0.5 rounded bg-amber-500 text-black text-xs font-black uppercase tracking-wider shrink-0">
-            SIMULADOR
-          </span>
+          <div className="flex items-center gap-2">
+            <span className="px-2 py-0.5 rounded bg-black text-amber-300 text-xs font-black uppercase tracking-wider shrink-0">
+              SIMULADOR
+            </span>
+            <span>
+              Driver: {instrument.driver || 'SimDriver'} · Datos sintéticos de prueba
+              {instrument.driverEnvConfigured === false ? ' (ERT_DRIVER no configurado → fallback sim)' : ''}
+            </span>
+          </div>
+
+          {driverCapabilities?.simPhysicalPanel && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                disabled={isTogglingSimSwitch}
+                onClick={() => handleToggleSimPhysical({ armed: !isHardwareArmed })}
+                className={`min-h-[36px] px-2.5 py-1 rounded-lg border text-xs font-black cursor-pointer transition-colors ${
+                  isHardwareArmed
+                    ? 'bg-emerald-600 text-white border-black'
+                    : 'bg-white/90 text-black border-black hover:bg-white'
+                }`}
+                title="Simular interruptor físico ENABLE TX (ADuM4223)"
+              >
+                ENABLE TX: {isHardwareArmed ? 'ARMADO' : 'OFF'}
+              </button>
+              <button
+                type="button"
+                disabled={isTogglingSimSwitch}
+                onClick={() => handleToggleSimPhysical({ estop: !isEstopActive })}
+                className={`min-h-[36px] px-2.5 py-1 rounded-lg border text-xs font-black cursor-pointer transition-colors ${
+                  isEstopActive
+                    ? 'bg-red-600 text-white border-black animate-pulse'
+                    : 'bg-white/90 text-black border-black hover:bg-white'
+                }`}
+                title="Simular pulsador físico E-STOP GPIO"
+              >
+                E-STOP: {isEstopActive ? 'ACTIVO' : 'LIBRE'}
+              </button>
+              <button
+                type="button"
+                disabled={isTogglingSimSwitch}
+                onClick={() => handleToggleSimPhysical({ localConfirmed: !isLocalConfirmed })}
+                className={`min-h-[36px] px-2.5 py-1 rounded-lg border text-xs font-black cursor-pointer transition-colors ${
+                  isLocalConfirmed
+                    ? 'bg-cyan-700 text-white border-black'
+                    : 'bg-white/90 text-black border-black hover:bg-white'
+                }`}
+                title="Simular botón físico de confirmación local para I > 50 mA (M-05)"
+              >
+                Conf. &gt;50mA: {isLocalConfirmed ? 'OK' : 'NO'}
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Experimental PiSpiDriver Banner */}
+      {(instrument.experimental || instrument.driver === 'PiSpiDriver') && (
+        <div
+          className={`px-3 py-1 text-xs font-mono font-bold flex items-center justify-between border-b shrink-0 z-30 ${
+            isSunlightMode ? 'bg-purple-200 text-black border-black' : 'bg-purple-950/80 text-purple-200 border-purple-500/50'
+          }`}
+          role="status"
+        >
+          <span>DRIVER EXPERIMENTAL · {instrument.driver || 'PiSpiDriver'} (fail-closed)</span>
+          <span className="px-2 py-0.5 rounded bg-purple-700 text-white text-[10px] font-black uppercase">EXPERIMENTAL</span>
         </div>
       )}
 
@@ -1416,33 +1823,39 @@ export default function App() {
               </div>
 
               <div className="flex items-center gap-2.5 shrink-0">
-                {isTxArmed || instrument.armed ? (
-                  <button
-                    type="button"
-                    onClick={disarmTx}
-                    className={`min-h-[40px] px-2.5 py-1 rounded-lg text-sm font-bold border flex items-center gap-1.5 cursor-pointer shrink-0 ${
+                {isEstopActive ? (
+                  <span
+                    className="min-h-[40px] px-2.5 py-1 rounded-lg text-sm font-black border border-black bg-red-600 text-white flex items-center gap-1.5 shrink-0"
+                    title="E-STOP físico activado en hardware (gate-drivers cortados a 0 V)"
+                  >
+                    <AlertOctagon className="w-4 h-4" />
+                    <span>E-STOP FÍSICO</span>
+                  </span>
+                ) : isHardwareArmed ? (
+                  <span
+                    className={`min-h-[40px] px-2.5 py-1 rounded-lg text-sm font-bold border flex items-center gap-1.5 shrink-0 ${
                       isSunlightMode
                         ? 'bg-amber-200 text-black border-black'
                         : 'bg-amber-500/20 text-amber-300 border-amber-400/60'
                     }`}
-                    title="Transmisor armado (hasta 420 V / 84 W). Clic para desarmar."
+                    title="Armado físico reportado por el equipo (status.armed === true)"
                   >
                     <Zap className="w-4 h-4" />
-                    <span>TX 420 V</span>
-                  </button>
+                    <span>ARMADO HW ({instrument.vbusV ? `${instrument.vbusV} V` : '420 V'})</span>
+                  </span>
                 ) : (
                   <button
                     type="button"
-                    onClick={() => setShowArmTxModal(true)}
+                    onClick={() => showToast('El armado del transmisor es físico (ENABLE TX en equipo).', 'info')}
                     className={`min-h-[40px] px-2.5 py-1 rounded-lg text-sm font-bold border flex items-center gap-1.5 cursor-pointer shrink-0 ${
                       isSunlightMode
                         ? 'bg-slate-100 text-slate-900 border-black'
                         : 'bg-[#111c2e] text-slate-200 border-slate-600'
                     }`}
-                    title="Transmisor en modo seguro (0 V)"
+                    title="Estado de solo lectura: desarmado físicamente (0 V)"
                   >
                     <Shield className="w-4 h-4" />
-                    <span>TX 0 V</span>
+                    <span>DESARMADO HW (0 V)</span>
                   </button>
                 )}
 
@@ -1452,7 +1865,7 @@ export default function App() {
                 </span>
                 <span className="hidden md:inline opacity-40">│</span>
                 <span className="hidden md:inline font-bold">
-                  RMS Stack: {avgError}%
+                  Repetibilidad: {avgError}%
                 </span>
               </div>
             </div>
@@ -1477,9 +1890,12 @@ export default function App() {
                 vbatMv: instrument.vbatMv,
                 vbusV: instrument.vbusV,
                 tap: instrument.tap,
-                armed: isTxArmed || Boolean(instrument.armed),
-                estop: instrument.estop,
+                armed: isHardwareArmed,
+                estop: isEstopActive,
+                localConfirmed: isLocalConfirmed,
                 sdOk: instrument.sdOk,
+                sdFreeMb: instrument.sdFreeMb,
+                temperatureC: instrument.temperatureC,
                 spMv: instrument.spMv,
                 progress: instrument.progress,
               }}
@@ -1495,7 +1911,7 @@ export default function App() {
               onChangeVbatMinV={setVbatMinV}
             />
 
-            {/* §3.3 State-Driven Bottom Control Strip (Primary >= 64px, no duplicate E-STOP) */}
+            {/* §3.3 State-Driven Bottom Control Strip (Primary >= 64px) */}
             <div
               className={`p-2 rounded-xl border flex flex-col gap-2 shrink-0 shadow-lg ${
                 isSunlightMode ? 'bg-white border-black text-black' : 'bg-[#09101a] border-[#18273e] text-white'
@@ -1519,7 +1935,13 @@ export default function App() {
                 const isOfflineBuffering = instrument.state === 'OFFLINE_BUFFERING';
                 const isDisconnected = !instrument.connected && !isOfflineBuffering;
                 const isCompleted = !isRunning && currentIndex >= totalPoints && totalPoints > 0;
-                const isArmedReady = instrument.connected && isQcPassed && (isTxArmed || Boolean(instrument.armed));
+                const localConfirmSatisfied = (config.maxCurrent ?? 200) <= 50 || isLocalConfirmed;
+                const isArmedReady =
+                  instrument.connected &&
+                  isQcPassed &&
+                  isHardwareArmed &&
+                  !isEstopActive &&
+                  localConfirmSatisfied;
 
                 if (isOfflineBuffering) {
                   return (
@@ -1543,7 +1965,7 @@ export default function App() {
                             : 'bg-rose-950/60 border-rose-500/60 text-rose-200'
                         }`}
                       >
-                        «Parar = pulsador físico»
+                        «Parar = pulsador físico E-STOP»
                       </div>
                     </div>
                   );
@@ -1659,49 +2081,64 @@ export default function App() {
                     <div className="flex flex-col sm:flex-row items-stretch gap-2 w-full">
                       <button
                         type="button"
-                        onClick={handleStartSurvey}
-                        className={`flex-1 min-h-[64px] px-4 py-3 rounded-xl text-base font-black border flex items-center justify-center gap-2 cursor-pointer ${
+                        onClick={requestStartSurvey}
+                        onMouseDown={startHoldAuthorize}
+                        onMouseUp={cancelHoldAuthorize}
+                        onMouseLeave={cancelHoldAuthorize}
+                        onTouchStart={startHoldAuthorize}
+                        onTouchEnd={cancelHoldAuthorize}
+                        className={`flex-1 relative overflow-hidden min-h-[64px] px-4 py-3 rounded-xl text-base font-black border flex items-center justify-center gap-2 cursor-pointer select-none ${
                           isSunlightMode
                             ? 'bg-emerald-700 hover:bg-emerald-800 text-white border-black'
                             : 'bg-emerald-600 hover:bg-emerald-500 text-white border-emerald-400'
                         }`}
                       >
+                        {isHoldingAuth && (
+                          <div
+                            style={{ width: `${holdAuthProgress}%` }}
+                            className="absolute inset-0 bg-amber-300/35 transition-all pointer-events-none"
+                          />
+                        )}
                         <Play className="w-5 h-5 fill-current" />
-                        <span>Iniciar</span>
+                        <span>{isHoldingAuth ? `Autorizando inicio · ${holdAuthProgress}%` : 'Autorizar inicio'}</span>
                       </button>
                       {currentIndex > 0 && (
                         <>
-                          <button
-                            type="button"
-                            onClick={handleStepSurvey}
-                            className={`min-h-[64px] px-4 py-3 rounded-xl text-sm font-bold border flex items-center justify-center gap-2 cursor-pointer ${
-                              isSunlightMode
-                                ? 'bg-slate-100 hover:bg-slate-200 text-black border-black'
-                                : 'bg-[#101b2c] hover:bg-[#182840] text-slate-100 border-[#263f63]'
-                            }`}
-                          >
-                            <StepForward className="w-4 h-4" />
-                            <span>+1</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setShowRemeasureModal(true)}
-                            className={`min-h-[64px] px-4 py-3 rounded-xl text-sm font-bold border flex items-center justify-center gap-2 cursor-pointer ${
-                              isSunlightMode
-                                ? 'bg-amber-100 hover:bg-amber-200 text-black border-black'
-                                : 'bg-[#1e1a14] hover:bg-[#2b241c] text-amber-200 border-amber-500/50'
-                            }`}
-                          >
-                            <RotateCcw className="w-4 h-4" />
-                            <span>Remedir</span>
-                          </button>
+                          {driverCapabilities?.step && (
+                            <button
+                              type="button"
+                              onClick={handleStepSurvey}
+                              className={`min-h-[64px] px-4 py-3 rounded-xl text-sm font-bold border flex items-center justify-center gap-2 cursor-pointer ${
+                                isSunlightMode
+                                  ? 'bg-slate-100 hover:bg-slate-200 text-black border-black'
+                                  : 'bg-[#101b2c] hover:bg-[#182840] text-slate-100 border-[#263f63]'
+                              }`}
+                            >
+                              <StepForward className="w-4 h-4" />
+                              <span>+1</span>
+                            </button>
+                          )}
+                          {driverCapabilities?.remeasure && (
+                            <button
+                              type="button"
+                              onClick={() => setShowRemeasureModal(true)}
+                              className={`min-h-[64px] px-4 py-3 rounded-xl text-sm font-bold border flex items-center justify-center gap-2 cursor-pointer ${
+                                isSunlightMode
+                                  ? 'bg-amber-100 hover:bg-amber-200 text-black border-black'
+                                  : 'bg-[#1e1a14] hover:bg-[#2b241c] text-amber-200 border-amber-500/50'
+                              }`}
+                            >
+                              <RotateCcw className="w-4 h-4" />
+                              <span>Remedir</span>
+                            </button>
+                          )}
                         </>
                       )}
                     </div>
                   );
                 }
 
-                // State CONECTADO (not armed or QC pending)
+                // State CONECTADO (QC pending or waiting for physical ENABLE TX / E-STOP release / local confirm)
                 return (
                   <div className="flex flex-col sm:flex-row items-stretch gap-2 w-full">
                     {!isQcPassed ? (
@@ -1721,25 +2158,14 @@ export default function App() {
                       <button
                         type="button"
                         onClick={requestStartSurvey}
-                        onMouseDown={startHoldArm}
-                        onMouseUp={cancelHoldArm}
-                        onMouseLeave={cancelHoldArm}
-                        onTouchStart={startHoldArm}
-                        onTouchEnd={cancelHoldArm}
-                        className={`flex-1 relative overflow-hidden min-h-[64px] px-4 py-3 rounded-xl text-base font-black border flex items-center justify-center gap-2 cursor-pointer select-none ${
+                        className={`flex-1 min-h-[64px] px-4 py-3 rounded-xl text-base font-black border flex items-center justify-center gap-2 cursor-pointer select-none ${
                           isSunlightMode
                             ? 'bg-black hover:bg-slate-800 text-white border-black'
                             : 'bg-amber-600 hover:bg-amber-500 text-black border-amber-300'
                         }`}
                       >
-                        {isHoldingArm && (
-                          <div
-                            style={{ width: `${holdArmProgress}%` }}
-                            className="absolute inset-0 bg-emerald-500/40 transition-all pointer-events-none"
-                          />
-                        )}
-                        <Zap className="w-5 h-5" />
-                        <span>{isHoldingArm ? `Armando TX · ${holdArmProgress}%` : 'Armar TX / Pre-Vuelo'}</span>
+                        <ShieldCheck className="w-5 h-5" />
+                        <span>Verificar Pre-Vuelo (7 puntos)</span>
                       </button>
                     )}
 
@@ -1756,7 +2182,7 @@ export default function App() {
                       <span>Tendido</span>
                     </button>
 
-                    {currentIndex > 0 && (
+                    {currentIndex > 0 && driverCapabilities?.remeasure && (
                       <button
                         type="button"
                         onClick={() => setShowRemeasureModal(true)}
@@ -1787,14 +2213,17 @@ export default function App() {
                 onRunContactTest={handleRunContactTest}
                 onUpdateContactSummary={(newSummary) => {
                   setContactSummary(newSummary);
-                  if (newSummary.badElectrodes?.length === 0) {
+                  if ((newSummary.badLoops?.length ?? 0) === 0 && (newSummary.badElectrodes?.length ?? 0) === 0) {
                     beeper.playCompletionChirp();
-                    showToast('Contactos corregidos: 0 electrodos críticos. Inyección desbloqueada.', 'success');
+                    showToast('Contactos verificados dentro del límite dinámico 0.8·R_max. Inyección habilitada.', 'success');
                   }
                 }}
                 onGoToSurvey={() => setActiveTab('survey')}
                 isLoadingContact={isLoadingContact}
                 isSunlightMode={isSunlightMode}
+                driverCapabilities={driverCapabilities ?? undefined}
+                iSetMa={config.maxCurrent ?? 200}
+                vbusV={instrument.vbusV}
               />
             )}
             {activeTab === 'config' && (
@@ -1810,7 +2239,9 @@ export default function App() {
                 contactSummary={contactSummary}
                 onGoToContactTest={() => setActiveTab('contact')}
                 isRunning={isRunning}
-                isArmed={isTxArmed || Boolean(instrument.armed)}
+                isArmed={isHardwareArmed}
+                driverCapabilities={driverCapabilities}
+                vbusV={instrument.vbusV}
               />
             )}
             {activeTab === 'files' && <FilesView isSunlightMode={isSunlightMode} x0OffsetM={config.x0OffsetM} />}
@@ -1917,7 +2348,7 @@ export default function App() {
         isSunlightMode={isSunlightMode}
       />
 
-      {/* QC & Exploration Campaign Certificate Report Modal */}
+      {/* Reporte de Campo Modal */}
       <ReportModal
         isOpen={isReportOpen}
         onClose={() => setIsReportOpen(false)}
@@ -1927,6 +2358,7 @@ export default function App() {
         instrument={instrument}
         fieldNotes={fieldNotes}
         isSunlightMode={isSunlightMode}
+        sid={activeSid}
       />
 
       {/* Survey Finalized Modal */}
@@ -1940,10 +2372,11 @@ export default function App() {
         isSunlightMode={isSunlightMode}
         onOpenQCReport={() => setIsReportOpen(true)}
         onGoToFiles={() => setActiveTab('files')}
+        isSimulator={isSimMode}
       />
 
-      {/* High-Voltage Transmitter Arming Interlock Modal */}
-      {showArmTxModal && (
+      {/* Start Authorization Safety Interlock Modal */}
+      {showAuthorizeModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-5 bg-black/85 backdrop-blur-sm">
           <div
             className={`w-full max-w-md rounded-2xl border p-5 shadow-2xl transition-colors font-sans flex flex-col gap-4 ${
@@ -1956,63 +2389,63 @@ export default function App() {
                   <Zap className="w-5 h-5" />
                 </div>
                 <div>
-                  <h3 className="text-sm sm:text-base font-black text-amber-400 tracking-tight">
-                    ENCLAVAMIENTO DE SEGURIDAD
+                  <h3 className="text-sm sm:text-base font-black text-amber-500 tracking-tight">
+                    AUTORIZACIÓN DE INICIO
                   </h3>
-                  <span className="text-[10px] font-mono text-slate-300">
-                    Transmisor ERT/IP · Hasta 420 V / 84 W
+                  <span className="text-[10px] font-mono opacity-80">
+                    Transmisor ERT/IP · Hasta 420 V / 84 W (Armado físico OK)
                   </span>
                 </div>
               </div>
               <button
-                onClick={() => setShowArmTxModal(false)}
-                className="p-1 rounded-lg hover:bg-slate-800 text-slate-400 hover:text-white cursor-pointer"
+                onClick={() => setShowAuthorizeModal(false)}
+                className="p-1 rounded-lg hover:bg-slate-800/20 cursor-pointer"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
 
-            <div className="text-xs space-y-2 leading-relaxed text-slate-200">
-              <p className="font-semibold text-amber-300">
+            <div className="text-xs space-y-2 leading-relaxed">
+              <p className="font-semibold text-amber-600 dark:text-amber-300">
                 ⚠️ ADVERTENCIA: La inyección de corriente eléctrica en tomografía genera tensiones de hasta 420 V (≤ 84 W / 200 mA) con riesgo de descarga.
               </p>
-              <div className="p-3 rounded-lg bg-black/40 border border-amber-500/20 space-y-1.5 font-mono text-[11px]">
-                <div className="flex items-center gap-2 text-emerald-400">
+              <div className={`p-3 rounded-lg border space-y-1.5 font-mono text-[11px] ${isSunlightMode ? 'bg-slate-50 border-black' : 'bg-black/40 border-amber-500/20'}`}>
+                <div className="flex items-center gap-2 text-emerald-700 dark:text-emerald-400">
                   <span>✓</span>
                   <span>Personal de cuadrilla alejado del tendido de cable</span>
                 </div>
-                <div className="flex items-center gap-2 text-emerald-400">
+                <div className="flex items-center gap-2 text-emerald-700 dark:text-emerald-400">
                   <span>✓</span>
-                  <span>Resistencia de contacto verificada (&lt; 5.0 kΩ)</span>
+                  <span>Lazo C1–C2 verificado (≤ {acceptableLoopKohm} kΩ @ {config.maxCurrent ?? 200} mA)</span>
                 </div>
-                <div className="flex items-center gap-2 text-emerald-400">
+                <div className="flex items-center gap-2 text-emerald-700 dark:text-emerald-400">
                   <span>✓</span>
-                  <span>Sin personas ni ganado en contacto con las picas</span>
+                  <span>Armado físico ENABLE TX = ON · E-STOP = LIBRE</span>
                 </div>
                 {(config.maxCurrent ?? 200) > 50 && (
-                  <div className="flex items-center gap-2 text-amber-300">
-                    <span>!</span>
-                    <span>Corriente configurada ({config.maxCurrent ?? 200} mA &gt; 50 mA): requiere confirmación local en consola</span>
+                  <div className="flex items-center gap-2 text-emerald-700 dark:text-emerald-400">
+                    <span>✓</span>
+                    <span>Confirmación local en equipo (&gt; 50 mA) verificada</span>
                   </div>
                 )}
               </div>
             </div>
 
-            <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-700/50">
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-700/30">
               <button
                 type="button"
-                onClick={() => setShowArmTxModal(false)}
-                className="px-4 py-2 rounded-xl text-xs font-bold border border-slate-600 hover:bg-slate-800 cursor-pointer"
+                onClick={() => setShowAuthorizeModal(false)}
+                className="px-4 py-2 rounded-xl text-xs font-bold border border-slate-500 cursor-pointer"
               >
-                Cancelar (Seguro 0V)
+                Cancelar
               </button>
               <button
                 type="button"
-                onClick={handleArmAndStart}
-                className="px-4 py-2 rounded-xl text-xs font-black bg-gradient-to-r from-amber-600 via-amber-500 to-yellow-600 hover:from-amber-500 hover:to-yellow-500 text-black border border-amber-300 shadow-lg cursor-pointer flex items-center gap-1.5"
+                onClick={handleAuthorizeAndStart}
+                className="px-4 py-2 rounded-xl text-xs font-black bg-gradient-to-r from-amber-600 via-amber-500 to-yellow-600 hover:from-amber-500 hover:to-yellow-500 text-black border border-black shadow-lg cursor-pointer flex items-center gap-1.5"
               >
                 <Zap className="w-4 h-4 fill-current" />
-                <span>ARMAR TX Y DISPARAR</span>
+                <span>AUTORIZAR INICIO</span>
               </button>
             </div>
           </div>
@@ -2180,14 +2613,14 @@ export default function App() {
         </div>
       )}
 
-      {/* 3-Point Pre-Flight Safety Interlock Modal */}
+      {/* 7-Point Pre-Flight Safety Interlock Modal */}
       <PreFlightModal
         isOpen={isPreFlightOpen}
         onClose={() => setIsPreFlightOpen(false)}
         data={preFlightData}
-        onArmAndStart={() => {
+        onAuthorizeStart={() => {
           setIsPreFlightOpen(false);
-          startArmCountdown();
+          startAuthorizationCountdown();
         }}
         onGoToContact={() => {
           setIsPreFlightOpen(false);
@@ -2196,7 +2629,7 @@ export default function App() {
         isSunlightMode={isSunlightMode}
       />
 
-      {/* Fullscreen High-Voltage Siren Countdown Beacon Overlay */}
+      {/* Fullscreen Start Authorization Countdown Overlay */}
       {countdownSeconds !== null && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/90 backdrop-blur-md">
           <div className="w-full max-w-sm rounded-3xl border-2 border-amber-400 bg-[#0e1626] p-6 text-center text-white shadow-2xl flex flex-col items-center gap-4">
@@ -2209,10 +2642,10 @@ export default function App() {
             <div className="space-y-1">
               <h3 className="text-lg font-black text-amber-400 flex items-center justify-center gap-2">
                 <Zap className="w-5 h-5 text-amber-400 animate-pulse" />
-                <span>ARMANDO TRANSMISOR</span>
+                <span>AUTORIZANDO INICIO</span>
               </h3>
               <p className="text-xs text-slate-300 font-mono">
-                Baliza sonora activa. Inyección de alto voltaje (420 V / 84 W) en curso en {countdownSeconds}s. Cuadrilla fuera de línea.
+                Baliza sonora activa. Inyección de alto voltaje (420 V / 84 W) iniciará en {countdownSeconds} s. Cuadrilla fuera de línea.
               </p>
             </div>
             <button
@@ -2220,7 +2653,7 @@ export default function App() {
               className="w-full py-3 rounded-xl bg-red-600 hover:bg-red-700 text-white font-black text-sm tracking-wider cursor-pointer border border-red-400 shadow-lg flex items-center justify-center gap-2"
             >
               <AlertOctagon className="w-4 h-4 fill-current" />
-              <span>CANCELAR ARMAR (0V)</span>
+              <span>CANCELAR INICIO</span>
             </button>
           </div>
         </div>
@@ -2249,7 +2682,7 @@ export default function App() {
             </div>
 
             <p className="text-sm leading-relaxed">
-              Si mDNS falla en terreno, use la IP directa del SoftAP del controlador (por defecto <strong>192.168.4.1</strong>).
+              Si mDNS falla en terreno, use la IP privada o SoftAP del controlador (por defecto <strong>192.168.4.1</strong>, puerto 81).
             </p>
 
             <input
@@ -2281,6 +2714,155 @@ export default function App() {
                 className="min-h-[48px] px-5 py-2 rounded-xl text-sm font-black bg-emerald-600 hover:bg-emerald-500 text-white border border-black cursor-pointer"
               >
                 Conectar ahora
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Gateway Authentication Modal (POST /api/login -> HttpOnly SameSite=Strict cookie + in-memory token) */}
+      {showAuthTokenModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm">
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              setIsSubmittingAuth(true);
+              setAuthErrorMsg(null);
+              try {
+                const res = await loginWithToken(authTokenInput);
+                if (!res.ok) {
+                  setAuthErrorMsg(res.error || 'Token inválido.');
+                  return;
+                }
+                setAuthTokenInput('');
+                setIsAuthReady(true);
+                setShowAuthTokenModal(false);
+                showToast('✓ Sesión autenticada (cookie HttpOnly + memoria JS).', 'success');
+              } catch {
+                setAuthErrorMsg('Error de red al autenticar con el gateway.');
+              } finally {
+                setIsSubmittingAuth(false);
+              }
+            }}
+            className={`w-full max-w-md rounded-2xl border p-5 shadow-2xl flex flex-col gap-4 ${
+              isSunlightMode ? 'bg-white border-black text-black' : 'bg-[#0c1424] border-amber-500/50 text-white'
+            }`}
+          >
+            <div className="flex items-center justify-between border-b border-slate-500/30 pb-3">
+              <div className="flex items-center gap-2">
+                <KeyRound className="w-5 h-5 text-amber-500" />
+                <h3 className="text-base font-black">Autenticación del Gateway</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowAuthTokenModal(false)}
+                className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl border border-slate-500/40 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <p className="text-xs leading-relaxed">
+              Ingrese el token configurado en <code>ERT_API_TOKEN</code>. Se verifica en servidor en tiempo constante y emite una cookie <code>HttpOnly</code> para el flujo SSE y comandos del equipo.
+            </p>
+
+            {authErrorMsg && (
+              <div className="p-2 rounded-lg bg-amber-500/20 border border-amber-500/50 text-xs font-mono font-bold">
+                {authErrorMsg}
+              </div>
+            )}
+
+            <input
+              type="password"
+              value={authTokenInput}
+              onChange={(e) => setAuthTokenInput(e.target.value)}
+              placeholder="Token de acceso (ERT_API_TOKEN)..."
+              autoComplete="current-password"
+              className={`w-full min-h-[48px] px-3 py-2 rounded-xl border font-mono text-sm font-bold ${
+                isSunlightMode ? 'bg-slate-100 border-black text-black' : 'bg-[#070e17] border-slate-600 text-white'
+              }`}
+            />
+
+            <div className="flex items-center justify-between gap-2">
+              {isAuthReady ? (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    await logoutSession();
+                    setIsAuthReady(false);
+                    setAuthTokenInput('');
+                    setAuthErrorMsg('Sesión cerrada.');
+                  }}
+                  className="min-h-[44px] px-3 py-2 rounded-xl text-xs font-bold border border-rose-500/60 text-rose-500 cursor-pointer"
+                >
+                  Cerrar sesión
+                </button>
+              ) : (
+                <span />
+              )}
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowAuthTokenModal(false)}
+                  className="min-h-[44px] px-4 py-2 rounded-xl text-sm font-bold border border-slate-500 cursor-pointer"
+                >
+                  Cerrar
+                </button>
+                <button
+                  type="submit"
+                  disabled={isSubmittingAuth || !authTokenInput.trim()}
+                  className="min-h-[44px] px-5 py-2 rounded-xl text-sm font-black bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white border border-black cursor-pointer"
+                >
+                  {isSubmittingAuth ? 'Verificando...' : 'Iniciar sesión'}
+                </button>
+              </div>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Simulator .z2d Export Confirmation Modal */}
+      {pendingZ2DFilename && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm">
+          <div
+            className={`w-full max-w-md rounded-2xl border p-5 shadow-2xl flex flex-col gap-4 ${
+              isSunlightMode ? 'bg-white border-black text-black' : 'bg-[#140e16] border-amber-500/50 text-white'
+            }`}
+          >
+            <div className="flex items-center justify-between border-b border-amber-500/30 pb-3">
+              <div className="flex items-center gap-2">
+                <AlertTriangle className="w-5 h-5 text-amber-500" />
+                <h3 className="text-base font-black">Confirmar Exportación .z2d de Simulador</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPendingZ2DFilename(null)}
+                className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl border border-slate-500/40 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <p className="text-xs leading-relaxed">
+              El archivo <strong className="font-mono">{pendingZ2DFilename}</strong> contiene datos sintéticos generados en modo <strong>SIMULADOR</strong>. Confirme si desea exportarlo a ZondRes2D (.z2d).
+            </p>
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setPendingZ2DFilename(null)}
+                className="min-h-[44px] px-4 py-2 rounded-xl text-sm font-bold border border-slate-500 cursor-pointer"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const target = pendingZ2DFilename;
+                  setPendingZ2DFilename(null);
+                  if (target) executeZ2DDownload(target);
+                }}
+                className="min-h-[44px] px-4 py-2 rounded-xl text-sm font-black bg-amber-500 hover:bg-amber-600 text-black border border-black cursor-pointer"
+              >
+                Confirmar Exportación .z2d
               </button>
             </div>
           </div>

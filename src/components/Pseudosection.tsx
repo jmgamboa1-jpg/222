@@ -1,11 +1,13 @@
 import React, { useMemo, useState, useRef, useEffect } from 'react';
 import {
+  ElectrodeRef,
   QuadripolePoint,
   computeHeuristicModel,
   computeReadingWeight,
   getCalibratedColor,
   getContourTickValues,
   getEdwardsDepthCoefficient,
+  isRemoteElectrode,
   ColorScaleConfig,
 } from '../utils/ert-math';
 import { IPDecayCurveView } from './IPDecayCurveView';
@@ -23,7 +25,10 @@ export interface LiveTelemetryData {
   tap?: number;
   armed?: boolean;
   estop?: boolean;
+  localConfirmed?: boolean;
   sdOk?: boolean;
+  sdFreeMb?: number;
+  temperatureC?: number;
   spMv?: number;
   progress: number;
 }
@@ -135,18 +140,25 @@ export const Pseudosection: React.FC<PseudosectionProps> = ({
 
   const lineLength = (totalElectrodes - 1) * spacing;
 
-  const getQuadripoleMult = (p?: [number, number, number, number]) => {
+  const getQuadripoleMult = (p?: [ElectrodeRef, ElectrodeRef, ElectrodeRef, ElectrodeRef]) => {
     if (!p || p.length < 4) return 1;
-    return p[1] === 0 ? Math.abs(p[3] - p[2]) : Math.max(1, Math.abs(p[1] - p[0]));
+    const pA = isRemoteElectrode(p[0]) ? 0 : (p[0] as number);
+    const pB = isRemoteElectrode(p[1]) ? 0 : (p[1] as number);
+    const pM = isRemoteElectrode(p[2]) ? 0 : (p[2] as number);
+    const pN = isRemoteElectrode(p[3]) ? 0 : (p[3] as number);
+    return isRemoteElectrode(p[1]) ? Math.max(1, Math.abs(pN - pM)) : Math.max(1, Math.abs(pB - pA));
   };
 
-  const getQuadripoleN = (p?: [number, number, number, number]) => {
+  const getQuadripoleN = (p?: [ElectrodeRef, ElectrodeRef, ElectrodeRef, ElectrodeRef]) => {
     if (!p || p.length < 4) return 1;
     const aMult = getQuadripoleMult(p);
-    if (p[1] === 0) {
-      return Math.max(1, Math.round(Math.abs(p[2] - p[0]) / Math.max(1, aMult)));
+    const pA = isRemoteElectrode(p[0]) ? 0 : (p[0] as number);
+    const pB = isRemoteElectrode(p[1]) ? 0 : (p[1] as number);
+    const pM = isRemoteElectrode(p[2]) ? 0 : (p[2] as number);
+    if (isRemoteElectrode(p[1])) {
+      return Math.max(1, Math.round(Math.abs(pM - pA) / Math.max(1, aMult)));
     }
-    return Math.max(1, Math.round(Math.abs(p[2] - p[1]) / Math.max(1, aMult)));
+    return Math.max(1, Math.round(Math.abs(pM - pB) / Math.max(1, aMult)));
   };
 
   // Available dipole spacings (a = 1*spacing, 2*spacing, 3*spacing)
@@ -361,10 +373,10 @@ export const Pseudosection: React.FC<PseudosectionProps> = ({
     if (!activeInspection || !activeInspection.p || activeInspection.p.length < 4) return null;
     const [a, b, m, n] = activeInspection.p;
     return {
-      aX: a > 0 ? scaleX((a - 1) * spacing) : null,
-      bX: b > 0 ? scaleX((b - 1) * spacing) : null,
-      mX: scaleX((m - 1) * spacing),
-      nX: scaleX((n - 1) * spacing),
+      aX: !isRemoteElectrode(a) ? scaleX(((a as number) - 1) * spacing) : null,
+      bX: !isRemoteElectrode(b) ? scaleX(((b as number) - 1) * spacing) : null,
+      mX: !isRemoteElectrode(m) ? scaleX(((m as number) - 1) * spacing) : null,
+      nX: !isRemoteElectrode(n) ? scaleX(((n as number) - 1) * spacing) : null,
       a, b, m, n,
     };
   }, [activeInspection, spacing, padLeft, plotW, lineLength]);
@@ -964,24 +976,28 @@ export const Pseudosection: React.FC<PseudosectionProps> = ({
                       strokeDasharray="3 3"
                     />
                   )}
-                  <line
-                    x1={inspectedElectrodes.mX}
-                    y1={padTop}
-                    x2={scaleX(activeInspection.x)}
-                    y2={scaleY(displayMode === 'heuristic' ? (activeInspection as any).depthZ ?? activeInspection.z : activeInspection.z)}
-                    stroke="#38bdf8"
-                    strokeWidth="1.2"
-                    strokeDasharray="3 3"
-                  />
-                  <line
-                    x1={inspectedElectrodes.nX}
-                    y1={padTop}
-                    x2={scaleX(activeInspection.x)}
-                    y2={scaleY(displayMode === 'heuristic' ? (activeInspection as any).depthZ ?? activeInspection.z : activeInspection.z)}
-                    stroke="#38bdf8"
-                    strokeWidth="1.2"
-                    strokeDasharray="3 3"
-                  />
+                  {inspectedElectrodes.mX !== null && (
+                    <line
+                      x1={inspectedElectrodes.mX}
+                      y1={padTop}
+                      x2={scaleX(activeInspection.x)}
+                      y2={scaleY(displayMode === 'heuristic' ? (activeInspection as any).depthZ ?? activeInspection.z : activeInspection.z)}
+                      stroke="#38bdf8"
+                      strokeWidth="1.2"
+                      strokeDasharray="3 3"
+                    />
+                  )}
+                  {inspectedElectrodes.nX !== null && (
+                    <line
+                      x1={inspectedElectrodes.nX}
+                      y1={padTop}
+                      x2={scaleX(activeInspection.x)}
+                      y2={scaleY(displayMode === 'heuristic' ? (activeInspection as any).depthZ ?? activeInspection.z : activeInspection.z)}
+                      stroke="#38bdf8"
+                      strokeWidth="1.2"
+                      strokeDasharray="3 3"
+                    />
+                  )}
                 </g>
               )}
 
@@ -1080,6 +1096,10 @@ export const Pseudosection: React.FC<PseudosectionProps> = ({
           const isEstop = Boolean(liveTelemetry?.estop);
           const isArmed = Boolean(liveTelemetry?.armed);
           const sdOk = liveTelemetry?.sdOk !== false;
+          const sdFreeMb = liveTelemetry?.sdFreeMb;
+          const isSdLow = typeof sdFreeMb === 'number' && sdFreeMb < 50;
+          const tempC = liveTelemetry?.temperatureC;
+          const isTempHigh = typeof tempC === 'number' && tempC >= 60;
           const vbatV = (liveTelemetry?.vbatMv ?? 12460) / 1000;
           const isVbatLow = vbatV < vbatMinV;
           const vbusV = liveTelemetry?.vbusV ?? 0;
@@ -1088,20 +1108,30 @@ export const Pseudosection: React.FC<PseudosectionProps> = ({
           const isComplianceLow = vbusV > 0 && complianceMarginPct < 20;
           const iMedMa = activePoint?.i ?? 0;
           const iRelErr = iSetMa > 0 && iMedMa > 0 ? Math.abs(iMedMa - iSetMa) / iSetMa : 0;
+          const iErrPct = Number((iRelErr * 100).toFixed(1));
           const isCurrAlert = iMedMa > 0 && (iSetMa >= 20 ? iRelErr > 0.01 : iRelErr > 0.05);
-          const rContactLimitKohm = (0.8 * (vbusV > 0 ? vbusV : 420)) / Math.max(1, iSetMa);
-          const qP = activePoint?.p ?? [0, 0, 0, 0];
-          const rC1 = qP[0] > 0 ? contactValuesKohm[qP[0] - 1] : undefined;
-          const rC2 = qP[1] > 0 ? contactValuesKohm[qP[1] - 1] : undefined;
-          const rP1 = qP[2] > 0 ? contactValuesKohm[qP[2] - 1] : undefined;
-          const rP2 = qP[3] > 0 ? contactValuesKohm[qP[3] - 1] : undefined;
-          const isContactHigh = [rC1, rC2, rP1, rP2].some((v) => typeof v === 'number' && v > rContactLimitKohm);
+          const effectiveVbus = vbusV > 0 ? Math.min(420, vbusV) : 420;
+          const rContactLimitKohm = (0.8 * effectiveVbus) / Math.max(1, iSetMa);
+          const qP = activePoint?.p ?? [null, null, null, null];
+          const rC1 = typeof qP[0] === 'number' && qP[0] > 0 ? contactValuesKohm[qP[0] - 1] : undefined;
+          const rC2 = typeof qP[1] === 'number' && qP[1] > 0 ? contactValuesKohm[qP[1] - 1] : undefined;
+          const rP1 = typeof qP[2] === 'number' && qP[2] > 0 ? contactValuesKohm[qP[2] - 1] : undefined;
+          const rP2 = typeof qP[3] === 'number' && qP[3] > 0 ? contactValuesKohm[qP[3] - 1] : undefined;
+          const rLoopC1C2 =
+            typeof rC1 === 'number' || typeof rC2 === 'number'
+              ? Number(((rC1 ?? 0) + (rC2 ?? 0)).toFixed(2))
+              : undefined;
+          const isContactHigh =
+            (typeof rLoopC1C2 === 'number' && rLoopC1C2 > rContactLimitKohm) ||
+            [rC1, rC2, rP1, rP2].some((v) => typeof v === 'number' && v > rContactLimitKohm / 2);
           const deltaVMv = activePoint?.v ?? 0;
           const isDeltaVLow = activePoint !== null && Math.abs(deltaVMv) < 0.1;
           const isDeltaVClip = Math.abs(deltaVMv) > 4750;
           const stackK = activePoint?.cycles ?? 0;
           const errPct = activePoint?.err ?? 0;
-          const ptWeight = activePoint ? (activePoint.weight ?? computeReadingWeight(errPct)) : 1;
+          const ptWeight = activePoint
+            ? (activePoint.weight ?? computeReadingWeight(errPct, { vMv: deltaVMv, k: activePoint.k, r: activePoint.r }))
+            : 1;
           const isErrHigh = errPct >= 10 || ptWeight === 0;
           const rhoVal = activePoint?.rho ?? 0;
           const isRhoNeg = activePoint !== null && (rhoVal < 0 || (activePoint.k * (deltaVMv / Math.max(0.001, iMedMa || 1))) < 0);
@@ -1120,7 +1150,7 @@ export const Pseudosection: React.FC<PseudosectionProps> = ({
                   <span className="text-2xl font-black leading-tight block">
                     {activePoint ? `${rhoVal.toFixed(1)}` : '--'}
                   </span>
-                  <span className="text-xs font-bold">Ω·m {isRhoNeg ? '· K·R < 0!' : ''}</span>
+                  <span className="text-xs font-bold">Ω·m {isRhoNeg ? '· K·R < 0 (W=0)' : ''}</span>
                 </div>
 
                 <div className={`p-2 rounded-lg border ${(isDeltaVLow || isDeltaVClip) ? 'bg-rose-100 border-rose-700 text-rose-950' : isSunlightMode ? 'bg-white border-black text-black' : 'bg-[#0c1524] border-[#1f3554]'}`}>
@@ -1134,7 +1164,7 @@ export const Pseudosection: React.FC<PseudosectionProps> = ({
                 </div>
               </div>
 
-              {/* All 12 §3.2 Telemetry Rows */}
+              {/* All §3.2 Telemetry Rows */}
               <div className={`p-2 rounded-lg border space-y-1.5 text-sm ${isSunlightMode ? 'bg-white border-black text-black' : 'bg-[#0a1220] border-[#1b2e49] text-slate-100'}`}>
                 <div className={`flex justify-between items-center ${isOffline ? 'text-rose-700 font-black' : ''}`}>
                   <span>Enlace</span>
@@ -1143,7 +1173,7 @@ export const Pseudosection: React.FC<PseudosectionProps> = ({
 
                 <div className={`flex justify-between items-center ${isEstop ? 'text-rose-700 font-black' : ''}`}>
                   <span>Armado / E-Stop</span>
-                  <strong>{isEstop ? 'E-STOP BLOQUEO' : isArmed ? 'ARMADO 420V' : 'SEGURO 0V'}</strong>
+                  <strong>{isEstop ? 'E-STOP ACTIVO' : isArmed ? 'ARMADO HW' : 'DESARMADO 0V'}</strong>
                 </div>
 
                 <div className={`flex justify-between items-center gap-2 ${isVbatLow ? 'text-rose-700 font-black' : ''}`}>
@@ -1172,16 +1202,20 @@ export const Pseudosection: React.FC<PseudosectionProps> = ({
 
                 <div className={`flex justify-between items-center ${isCurrAlert ? 'text-rose-700 font-black' : ''}`}>
                   <span>I_set / I_med</span>
-                  <strong>{iSetMa} / {activePoint ? iMedMa.toFixed(1) : '--'} mA</strong>
+                  <strong>
+                    {iSetMa} / {activePoint ? iMedMa.toFixed(1) : '--'} mA{activePoint && iMedMa > 0 ? ` (${iErrPct}%)` : ''}
+                  </strong>
                 </div>
 
                 <div className={`${isContactHigh ? 'text-rose-700 font-black' : ''}`}>
                   <div className="flex justify-between items-center">
-                    <span>R contacto</span>
-                    <span className="text-xs font-bold">límite ≤ {rContactLimitKohm.toFixed(1)} kΩ</span>
+                    <span>R_lazo C1–C2</span>
+                    <span className="text-xs font-bold">
+                      {rLoopC1C2 !== undefined ? `${rLoopC1C2} kΩ` : '--'} / ≤ {rContactLimitKohm.toFixed(2)} kΩ
+                    </span>
                   </div>
                   <div className="text-xs font-bold mt-0.5">
-                    C1:{rC1 !== undefined ? rC1.toFixed(2) : '--'} · C2:{rC2 !== undefined ? rC2.toFixed(2) : '--'} · P1:{rP1 !== undefined ? rP1.toFixed(2) : '--'} · P2:{rP2 !== undefined ? rP2.toFixed(2) : '--'} kΩ
+                    C1:{rC1 !== undefined ? rC1.toFixed(2) : '--'} · C2:{isRemoteElectrode(qP[1]) ? '∞' : rC2 !== undefined ? rC2.toFixed(2) : '--'} · P1:{rP1 !== undefined ? rP1.toFixed(2) : '--'} · P2:{rP2 !== undefined ? rP2.toFixed(2) : '--'} kΩ
                   </div>
                 </div>
 
@@ -1200,9 +1234,20 @@ export const Pseudosection: React.FC<PseudosectionProps> = ({
                   <strong>{currentIndex}/{totalPoints} · n={curN}/{nMax} · {etaMin} min</strong>
                 </div>
 
-                <div className={`flex justify-between items-center ${!sdOk ? 'text-rose-700 font-black' : ''}`}>
-                  <span>microSD</span>
-                  <strong>{sdOk ? 'OK (JSONL)' : 'FALLA · BLOQUEO START'}</strong>
+                <div className={`flex justify-between items-center ${isTempHigh ? 'text-rose-700 font-black' : ''}`}>
+                  <span>Temp. Equipo</span>
+                  <strong>{typeof tempC === 'number' ? `${tempC.toFixed(1)} °C` : '--'}</strong>
+                </div>
+
+                <div className={`flex justify-between items-center ${(!sdOk || isSdLow) ? 'text-rose-700 font-black' : ''}`}>
+                  <span>microSD Equipo</span>
+                  <strong>
+                    {!sdOk
+                      ? 'E_SD · BLOQUEO'
+                      : typeof sdFreeMb === 'number'
+                      ? `OK (${sdFreeMb.toFixed(1)} MB)`
+                      : 'OK (JSONL)'}
+                  </strong>
                 </div>
               </div>
             </div>
@@ -1219,7 +1264,7 @@ export const Pseudosection: React.FC<PseudosectionProps> = ({
                       : 'bg-emerald-100 text-emerald-900 border-emerald-700'
                   }`}
                 >
-                  {activeInspection.err > errorThreshold ? 'RECHAZADO' : 'MEDIDO'}
+                  {activeInspection.err > errorThreshold || (activeInspection.weight ?? 1) === 0 ? 'RECHAZADO' : 'MEDIDO'}
                 </span>
               </div>
 
@@ -1238,7 +1283,7 @@ export const Pseudosection: React.FC<PseudosectionProps> = ({
 
               {activeInspection.p && activeInspection.p.length >= 4 && (
                 <div className={`p-2 rounded-lg border space-y-1 text-xs ${isSunlightMode ? 'bg-white border-black' : 'bg-black/30 border-slate-800'}`}>
-                  <div>C1-C2 (Tx): <strong>#{activeInspection.p[0]} - {activeInspection.p[1] === 0 ? '∞' : `#${activeInspection.p[1]}`}</strong></div>
+                  <div>C1-C2 (Tx): <strong>#{activeInspection.p[0]} - {isRemoteElectrode(activeInspection.p[1]) ? '*C2 (∞)' : `#${activeInspection.p[1]}`}</strong></div>
                   <div>P1-P2 (Rx): <strong>#{activeInspection.p[2]} - #{activeInspection.p[3]}</strong></div>
                   <div>a={getQuadripoleMult(activeInspection.p) * spacing} m · n={getQuadripoleN(activeInspection.p)} · K={activeInspection.k.toFixed(1)} m</div>
                 </div>

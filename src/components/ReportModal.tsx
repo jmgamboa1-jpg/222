@@ -10,6 +10,7 @@ interface ReportModalProps {
   points: QuadripolePoint[];
   contactSummary: any;
   instrument: any;
+  sid?: number;
   fieldNotes?: FieldNote[];
   isSunlightMode: boolean;
 }
@@ -21,6 +22,7 @@ export const ReportModal: React.FC<ReportModalProps> = ({
   points,
   contactSummary,
   instrument,
+  sid,
   fieldNotes = [],
   isSunlightMode,
 }) => {
@@ -40,6 +42,9 @@ export const ReportModal: React.FC<ReportModalProps> = ({
   const qcCompliancePct = measuredPoints.length
     ? Math.round((pointsUnderThreshold / measuredPoints.length) * 100)
     : null;
+
+  const driverTag = instrument?.simulator ? 'sim (SimDriver)' : (instrument?.driver || 'Esp32WsDriver');
+  const lastCal = instrument?.lastCalibration;
 
   const handlePrint = () => {
     window.print();
@@ -66,7 +71,7 @@ export const ReportModal: React.FC<ReportModalProps> = ({
             </div>
             <div>
               <h2 className="text-sm sm:text-base font-bold uppercase tracking-tight">
-                Certificado de Campaña y Control de Calidad (QC)
+                Reporte de Campo y Control de Calidad (QC)
               </h2>
               <p className="text-xs opacity-75">
                 Informe Técnico de Adquisición ERT / TDIP
@@ -104,15 +109,21 @@ export const ReportModal: React.FC<ReportModalProps> = ({
           >
             <div>
               <span className="text-[10px] uppercase font-bold tracking-wider opacity-70 block">
-                INFORME TÉCNICO DE ADQUISICIÓN DE TERRENO
+                REPORTE DE CAMPO · ADQUISICIÓN EN TERRENO
               </span>
               <span className="text-base font-bold">LÍNEA: {config.jobName}</span>
               <div className="text-[11px] opacity-80 mt-0.5">
-                Instrumento: Consola ERT/IP (Tx ≤ 84 W / 420 V · RX 1CH V+I) · FW {instrument.firmware}
+                SID: {sid || 'N/D'} · Driver: {driverTag} · fw_version: {instrument?.firmware || '1.1'} · Red: {config.mainsHz ?? 50} Hz
+              </div>
+              <div className="text-[11px] opacity-80 mt-0.5">
+                Calibración 100 Ω E96:{' '}
+                {lastCal
+                  ? `${lastCal.measuredOhm} Ω (error ${lastCal.errorPct}%, ${lastCal.passed ? 'PASS' : 'FAIL'})`
+                  : 'No ejecutada en sesión'}
               </div>
             </div>
             <div className="text-right">
-              <span className="text-[10px] opacity-70 block">CUMPLIMIENTO QC (&le; {threshold}%)</span>
+              <span className="text-[10px] opacity-70 block">CUMPLIMIENTO err_thr (&le; {threshold}%)</span>
               <span
                 className={`text-xl font-bold ${
                   qcCompliancePct === null
@@ -174,7 +185,7 @@ export const ReportModal: React.FC<ReportModalProps> = ({
                 </span>
               </div>
               <div>
-                <span className="opacity-70 block text-[10px]">ERROR PROMEDIO (REPEAT)</span>
+                <span className="opacity-70 block text-[10px]">REPETIBILIDAD MEDIA</span>
                 <span className={`text-base font-bold ${isSunlightMode ? 'text-emerald-800' : 'text-emerald-400'}`}>
                   {avgErr}{avgErr !== '—' ? '%' : ''}
                 </span>
@@ -202,14 +213,19 @@ export const ReportModal: React.FC<ReportModalProps> = ({
               }`}
             >
               <span className="font-bold uppercase tracking-wider block text-xs mb-2">
-                Auditoría de Acoplamiento Suelo-Pica (Contact Test)
+                Auditoría Dinámica de Lazo C1–C2 (R_max = V_bus / I_set)
               </span>
               <p className="text-xs opacity-85 leading-relaxed mb-3">
-                Mediana de red registrada: <strong>{contactSummary.medianKohm} kΩ</strong>. El {Math.round(((contactSummary.under1_8k ?? contactSummary.under2k) / contactSummary.totalElectrodes) * 100)}% de los electrodos presentaron contacto óptimo (&lt; 1.8 kΩ, hasta 200 mA en 420 V), con {contactSummary.between1_8and5k ?? contactSummary.between2and5k} electrodos en rango aceptable (1.8 - 5.0 kΩ) y {contactSummary.over5k ?? (contactSummary.between5and10k + contactSummary.over10k)} en nivel crítico (&gt; 5.0 kΩ).
+                Mediana de lazo C1–C2: <strong>{contactSummary.medianLoopKohm ?? contactSummary.medianKohm} kΩ</strong> (peor lazo:{' '}
+                <strong>{contactSummary.worstLoopKohm ?? '—'} kΩ</strong>). Límites para{' '}
+                <strong>{contactSummary.iSetMa ?? config.maxCurrent ?? 200} mA @ {contactSummary.effectiveVbusV ?? 420} V</strong>: R_max ={' '}
+                {contactSummary.rMaxKohm} kΩ · OK ≤ {contactSummary.okKohm} kΩ · Aceptable ≤ {contactSummary.acceptableKohm} kΩ. Picas:{' '}
+                {contactSummary.optimalCount} óptimas, {contactSummary.acceptableCount} aceptables, {contactSummary.criticalCount} críticas.
               </p>
-              {contactSummary.badElectrodes?.length > 0 && (
+              {contactSummary.badLoops?.length > 0 && (
                 <div className={`text-[11px] font-bold ${isSunlightMode ? 'text-amber-800' : 'text-amber-400'}`}>
-                  Electrodos con acondicionamiento de salmuera requerido: {contactSummary.badElectrodes.map((e: any) => `#${e.electrode}`).join(', ')}.
+                  Lazos C1–C2 críticos (&gt; {contactSummary.acceptableKohm} kΩ):{' '}
+                  {contactSummary.badLoops.map((l: any) => `P${l.c1}-P${l.c2} (${l.loopKohm} kΩ)`).join(', ')}.
                 </div>
               )}
             </div>
@@ -258,7 +274,7 @@ export const ReportModal: React.FC<ReportModalProps> = ({
               isSunlightMode ? 'border-black hover:bg-slate-200' : 'border-slate-700 hover:bg-slate-800'
             }`}
           >
-            Cerrar Certificado
+            Cerrar Reporte
           </button>
         </div>
       </div>
