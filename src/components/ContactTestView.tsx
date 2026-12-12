@@ -483,7 +483,7 @@ export const ContactTestView: React.FC<ContactTestViewProps> = ({
           {displayStyle === 'bars' && (
             <div className="relative">
               <div
-                className={`h-56 rounded-lg p-3 pt-6 flex items-end gap-1 overflow-x-auto border relative ${
+                className={`h-52 sm:h-56 rounded-lg p-2 sm:p-3 pt-6 flex items-end gap-[2px] sm:gap-1 overflow-hidden border relative ${
                   isSunlightMode ? 'bg-slate-100 border-black' : 'bg-[#070d16] border-[#152338]'
                 }`}
               >
@@ -524,7 +524,7 @@ export const ContactTestView: React.FC<ContactTestViewProps> = ({
                     <div
                       key={elNum}
                       onClick={() => toggleSelectElectrode(elNum)}
-                      className={`flex-1 min-w-[12px] max-w-[22px] flex flex-col items-center group relative h-full justify-end cursor-pointer transition-all ${
+                      className={`flex-1 min-w-[3px] max-w-[22px] flex flex-col items-center group relative h-full justify-end cursor-pointer transition-all ${
                         isSelected ? 'ring-2 ring-cyan-400 rounded-t' : ''
                       }`}
                     >

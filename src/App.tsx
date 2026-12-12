@@ -78,6 +78,7 @@ interface InstrumentStatus {
   spMv?: number;
   host?: string;
   lastCalibration?: CalibrationResult | null;
+  stormAlert?: boolean;
 }
 
 export default function App() {
@@ -140,9 +141,15 @@ export default function App() {
   const [isPreFlightOpen, setIsPreFlightOpen] = useState(false);
   const [preFlightData, setPreFlightData] = useState<PreFlightCheckData | null>(null);
   const [isStormAlertActive, setIsStormAlertActive] = useState(false);
+  const [crewClearedConfirmed, setCrewClearedConfirmed] = useState(false);
+  const [estopState, setEstopState] = useState<'idle' | 'sending' | 'confirmed' | 'unconfirmed'>('idle');
+  const [lastTelemetryAt, setLastTelemetryAt] = useState<number | null>(null);
+  const [telemetryAgeSec, setTelemetryAgeSec] = useState<number | null>(null);
+  const [pendingConfigOverwrite, setPendingConfigOverwrite] = useState<(SequenceConfig & { jobName: string }) | null>(null);
   const [holdAuthProgress, setHoldAuthProgress] = useState(0);
   const [isHoldingAuth, setIsHoldingAuth] = useState(false);
   const holdAuthIntervalRef = useRef<NodeJS.Timeout | null>(null);
+  const holdCompletedRef = useRef<boolean>(false);
   const [countdownSeconds, setCountdownSeconds] = useState<number | null>(null);
   const countdownIntervalRef = useRef<NodeJS.Timeout | null>(null);
 
@@ -192,28 +199,29 @@ export default function App() {
     }
   }, [isSunlightMode]);
 
-  // Telemetry state
+  // Telemetry state (unhydrated until gateway responds)
   const [instrument, setInstrument] = useState<InstrumentStatus>({
-    connected: true,
-    connecting: false,
-    simulator: true,
+    connected: false,
+    connecting: true,
+    simulator: false,
     experimental: false,
-    driver: 'SimDriver',
+    driver: '—',
     state: 'IDLE',
     progress: 0,
-    batteryPct: 88,
-    rssiDbm: -58,
+    batteryPct: 0,
+    rssiDbm: 0,
     ssid: 'ERT-Controller',
-    ip: '192.168.1.1',
-    firmware: '1.0',
+    ip: '—',
+    firmware: '—',
     transmitterPowerW: 84,
     maxVoltageVp: 420,
     channels: 1,
-    temperatureC: 28.4,
+    temperatureC: 0,
     armed: false,
     estop: false,
     localConfirmed: false,
     sdOk: true,
+    stormAlert: false,
   });
 
   // Authoritative hardware interlock states (read-only from instrument telemetry)
@@ -323,13 +331,15 @@ export default function App() {
       const instData = await instRes.json();
 
       if (instData.status === 'ok') {
+        setLastTelemetryAt(Date.now());
         setInstrument(instData.instrument);
+        if (typeof instData.instrument?.stormAlert === 'boolean') {
+          setIsStormAlertActive(instData.instrument.stormAlert);
+        }
         if (instData.driverCapabilities) {
           setDriverCapabilities(instData.driverCapabilities);
         }
-        if (instData.contactSummary) {
-          setContactSummary(instData.contactSummary);
-        }
+        setContactSummary(instData.contactSummary ?? null);
       }
 
       if (surveyRes.status === 401) {
@@ -360,6 +370,13 @@ export default function App() {
   };
 
   useEffect(() => {
+    const ageTimer = setInterval(() => {
+      setTelemetryAgeSec(lastTelemetryAt ? Math.max(0, Math.floor((Date.now() - lastTelemetryAt) / 1000)) : null);
+    }, 1000);
+    return () => clearInterval(ageTimer);
+  }, [lastTelemetryAt]);
+
+  useEffect(() => {
     bootstrapAuthSession()
       .then(({ authenticated, tokenRequired }) => {
         if (authenticated) {
@@ -374,14 +391,20 @@ export default function App() {
 
     const interval = setInterval(() => {
       apiFetch('/api/instrument/status')
-        .then((r) => r.json())
+        .then((r) => (r.ok ? r.json() : null))
         .then((d) => {
-          if (d.status === 'ok') {
+          if (d?.status === 'ok') {
+            setLastTelemetryAt(Date.now());
             setInstrument(d.instrument);
+            if (typeof d.instrument?.stormAlert === 'boolean') {
+              setIsStormAlertActive(d.instrument.stormAlert);
+            }
             if (d.driverCapabilities) setDriverCapabilities(d.driverCapabilities);
           }
         })
-        .catch(() => {});
+        .catch(() => {
+          // Telemetry age tracker will flag OBSOLETO after 10 s without response
+        });
     }, 5000);
 
     return () => {
@@ -527,7 +550,11 @@ export default function App() {
     es.addEventListener('instrument_state', (e: MessageEvent) => {
       try {
         const data = JSON.parse(e.data);
+        setLastTelemetryAt(Date.now());
         setInstrument((prev) => ({ ...prev, ...data }));
+        if (typeof data.stormAlert === 'boolean') {
+          setIsStormAlertActive(data.stormAlert);
+        }
         if (typeof data.spMv === 'number') {
           const nowTs = Date.now();
           if (prevSpSampleRef.current) {
@@ -540,6 +567,66 @@ export default function App() {
       } catch (err) {
         console.error(err);
       }
+    });
+
+    es.addEventListener('emergency_stop', (e: MessageEvent) => {
+      if (countdownIntervalRef.current) {
+        clearInterval(countdownIntervalRef.current);
+        countdownIntervalRef.current = null;
+      }
+      setCountdownSeconds(null);
+      cancelHoldAuthorize();
+      setShowAuthorizeModal(false);
+      setIsRunning(false);
+      setInstrument((prev) => ({ ...prev, armed: false, vbusV: 0, state: 'IDLE' }));
+      setEstopState('confirmed');
+      beeper.playWarningBuzz();
+      try {
+        const data = JSON.parse(e.data);
+        if (data?.message) showToast(`🛑 ${data.message}`, 'warning');
+      } catch {
+        showToast('🛑 ABORTAR (sw) recibido desde controlador.', 'warning');
+      }
+    });
+
+    es.addEventListener('storm_alert', (e: MessageEvent) => {
+      try {
+        const data = JSON.parse(e.data);
+        const active = data?.active !== false;
+        if (active) {
+          if (countdownIntervalRef.current) {
+            clearInterval(countdownIntervalRef.current);
+            countdownIntervalRef.current = null;
+          }
+          setCountdownSeconds(null);
+          cancelHoldAuthorize();
+          setShowAuthorizeModal(false);
+          setIsRunning(false);
+          setIsStormAlertActive(true);
+          setInstrument((prev) => ({ ...prev, armed: false, vbusV: 0, state: 'IDLE', stormAlert: true }));
+          beeper.playWarningBuzz();
+          showToast(data?.message || '⚡ ALERTA DE TORMENTA ELÉCTRICA ACTIVA.', 'warning');
+        } else {
+          setIsStormAlertActive(false);
+          setInstrument((prev) => ({ ...prev, stormAlert: false }));
+          showToast('Alerta de tormenta desactivada.', 'info');
+        }
+      } catch {
+        setIsRunning(false);
+        setIsStormAlertActive(true);
+      }
+    });
+
+    es.addEventListener('sequence_updated', (e: MessageEvent) => {
+      try {
+        const data = JSON.parse(e.data);
+        if (data?.qcInvalidated) {
+          setContactSummary(null);
+        }
+      } catch {
+        // ignore
+      }
+      fetchState();
     });
 
     es.addEventListener('driver_error', (e: MessageEvent) => {
@@ -778,6 +865,10 @@ export default function App() {
       await connectWithHost();
       return;
     }
+    if (isRunning) {
+      showToast('Adquisición en curso: finalice o ejecute ABORTAR (sw) antes de desconectar el enlace.', 'warning');
+      return;
+    }
     try {
       const res = await apiFetch('/api/instrument/connect', {
         method: 'POST',
@@ -802,6 +893,7 @@ export default function App() {
       const data = await res.json();
       if (data.status === 'ok') {
         setIsRunning(true);
+        setEstopState('idle');
         beeper.playShotBeep();
         showToast('✓ Adquisición iniciada con armado físico verificado.', 'info');
         fetchState();
@@ -824,8 +916,17 @@ export default function App() {
   );
   const acceptableLoopKohm = contactSummary?.acceptableKohm ?? dynThresholds.acceptableKohm;
 
+  const qcMatchesElectrodes = Boolean(
+    contactSummary && contactSummary.totalElectrodes === config.electrodes
+  );
+  const qcNotExpired = Boolean(
+    contactSummary &&
+    (!contactSummary.timestamp || Date.now() - Number(contactSummary.timestamp) <= 60 * 60 * 1000)
+  );
   const isQcPassed = Boolean(
     contactSummary &&
+    qcMatchesElectrodes &&
+    qcNotExpired &&
     (Array.isArray(contactSummary.badLoops) ? contactSummary.badLoops.length === 0 : true) &&
     (Array.isArray(contactSummary.badElectrodes) ? contactSummary.badElectrodes.length === 0 : true) &&
     (typeof contactSummary.criticalCount === 'number' ? contactSummary.criticalCount === 0 : true)
@@ -839,35 +940,84 @@ export default function App() {
     setCountdownSeconds(null);
     cancelHoldAuthorize();
     setShowAuthorizeModal(false);
-
-    try {
-      const res = await apiFetch('/api/instrument/emergency-stop', { method: 'POST' });
-      checkAuthStatus(res);
-    } catch (e) {
-      console.error(e);
-    }
-
-    setIsRunning(false);
+    setEstopState('sending');
     beeper.playWarningBuzz();
-    showToast('🛑 ABORTADO (sw): Parada enviada por software (0 V). Corte definitivo recae en el pulsador físico E-STOP.', 'warning');
-    fetchState();
+
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 4000);
+    try {
+      const res = await apiFetch('/api/instrument/emergency-stop', {
+        method: 'POST',
+        signal: controller.signal,
+      });
+      clearTimeout(timeoutId);
+      if (!checkAuthStatus(res)) {
+        setEstopState('unconfirmed');
+        return;
+      }
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data?.status === 'ok') {
+        setIsRunning(false);
+        setInstrument((prev) => ({ ...prev, armed: false, vbusV: 0, state: 'IDLE' }));
+        setEstopState('confirmed');
+        showToast('🛑 ABORTADO (sw) CONFIRMADO a 0 V. Corte definitivo recae en el pulsador físico E-STOP.', 'warning');
+        fetchState();
+        return;
+      }
+      setEstopState('unconfirmed');
+      showToast('⚠️ E-STOP SW SIN CONFIRMAR: El servidor rechazó la parada. Use el pulsador físico E-STOP.', 'warning');
+    } catch (e) {
+      clearTimeout(timeoutId);
+      console.error(e);
+      setEstopState('unconfirmed');
+      showToast('⚠️ E-STOP SW SIN CONFIRMAR (timeout/enlace). Accione el pulsador físico E-STOP del equipo.', 'warning');
+    }
   };
 
   const handleToggleStormAlert = async () => {
     if (!isStormAlertActive) {
+      if (countdownIntervalRef.current) {
+        clearInterval(countdownIntervalRef.current);
+        countdownIntervalRef.current = null;
+      }
+      setCountdownSeconds(null);
+      cancelHoldAuthorize();
+      setShowAuthorizeModal(false);
       try {
-        const res = await apiFetch('/api/instrument/storm-alert', { method: 'POST' });
+        const res = await apiFetch('/api/instrument/storm-alert', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ active: true }),
+        });
         if (!checkAuthStatus(res)) return;
+        if (res.ok) {
+          setIsRunning(false);
+          setIsStormAlertActive(true);
+          beeper.playWarningBuzz();
+          showToast('⚡ ALERTA DE TORMENTA: Transmisor desconectado y picas a tierra de seguridad.', 'warning');
+          return;
+        }
       } catch (e) {
         console.error(e);
       }
-      setIsRunning(false);
-      setIsStormAlertActive(true);
-      beeper.playWarningBuzz();
-      showToast('⚡ ALERTA DE TORMENTA: Transmisor desconectado y picas a tierra de seguridad.', 'warning');
+      showToast('Error enviando alerta de tormenta al controlador; desconecte físicamente el tendido.', 'warning');
     } else {
-      setIsStormAlertActive(false);
-      showToast('Alerta de tormenta desactivada. Línea reconectada.', 'info');
+      try {
+        const res = await apiFetch('/api/instrument/storm-alert', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ active: false }),
+        });
+        if (!checkAuthStatus(res)) return;
+        if (res.ok) {
+          setIsStormAlertActive(false);
+          showToast('Alerta de tormenta desactivada. Verifique Pre-Vuelo antes de reanudar.', 'info');
+          fetchState();
+        }
+      } catch (e) {
+        console.error(e);
+        showToast('No se pudo confirmar desactivación en el controlador.', 'warning');
+      }
     }
   };
 
@@ -987,7 +1137,7 @@ export default function App() {
     }
 
     try {
-      const res = await fetch(`/api/instrument/preflight-check?vbatMinV=${encodeURIComponent(vbatMinV)}`);
+      const res = await apiFetch(`/api/instrument/preflight-check?vbatMinV=${encodeURIComponent(vbatMinV)}`);
       const data: PreFlightCheckData = await res.json();
       setPreFlightData(data);
 
@@ -1019,13 +1169,19 @@ export default function App() {
       return;
     }
 
+    setCrewClearedConfirmed(false);
     setShowAuthorizeModal(true);
   };
 
   const startHoldAuthorize = () => {
-    if (!isHardwareArmed || isEstopActive) {
+    if (!isHardwareArmed || isEstopActive || countdownIntervalRef.current) {
       return;
     }
+    if (holdAuthIntervalRef.current) {
+      clearInterval(holdAuthIntervalRef.current);
+      holdAuthIntervalRef.current = null;
+    }
+    holdCompletedRef.current = false;
     setIsHoldingAuth(true);
     setHoldAuthProgress(0);
     const start = Date.now();
@@ -1041,10 +1197,11 @@ export default function App() {
           clearInterval(holdAuthIntervalRef.current);
           holdAuthIntervalRef.current = null;
         }
+        holdCompletedRef.current = true;
         setIsHoldingAuth(false);
         setHoldAuthProgress(0);
-        setShowAuthorizeModal(false);
-        startAuthorizationCountdown();
+        // Route through the same pre-flight & unchecked crew-clearance gate
+        requestStartSurvey();
       }
     }, 40);
   };
@@ -1059,6 +1216,9 @@ export default function App() {
   };
 
   const startAuthorizationCountdown = () => {
+    if (countdownIntervalRef.current) {
+      return;
+    }
     if (!isHardwareArmed || isEstopActive) {
       beeper.playWarningBuzz();
       showToast('E_NOT_ARMED: Hardware desarmado; no es posible autorizar el inicio.', 'warning');
@@ -1095,7 +1255,13 @@ export default function App() {
   };
 
   const handleAuthorizeAndStart = () => {
+    if (!crewClearedConfirmed) {
+      beeper.playWarningBuzz();
+      showToast('Confirme manualmente que la cuadrilla está alejada del tendido.', 'warning');
+      return;
+    }
     setShowAuthorizeModal(false);
+    setCrewClearedConfirmed(false);
     startAuthorizationCountdown();
   };
 
@@ -1225,7 +1391,7 @@ export default function App() {
     let targetFilename = lastSavedFilename;
     if (!targetFilename) {
       try {
-        const res = await fetch('/api/files');
+        const res = await apiFetch('/api/files');
         const data = await res.json();
         if (data.status === 'ok' && Array.isArray(data.files) && data.files.length > 0) {
           targetFilename = data.files[0].name;
@@ -1267,7 +1433,7 @@ export default function App() {
     }
   };
 
-  const handleSaveConfig = async (newCfg: SequenceConfig & { jobName: string }) => {
+  const executeSaveConfig = async (newCfg: SequenceConfig & { jobName: string }) => {
     try {
       const res = await apiFetch('/api/survey/config', {
         method: 'POST',
@@ -1278,6 +1444,10 @@ export default function App() {
       const data = await res.json();
       if (data.status === 'ok') {
         setConfig(data.config);
+        if (data.qcInvalidated) {
+          setContactSummary(null);
+          showToast('Tendido actualizado: QC de picas invalidado; re-ejecute ELECTRODE_TEST.', 'warning');
+        }
         if (data.driverCapabilities) setDriverCapabilities(data.driverCapabilities);
         fetchState();
       } else if (data.error) {
@@ -1286,6 +1456,18 @@ export default function App() {
     } catch (e) {
       console.error(e);
     }
+  };
+
+  const handleSaveConfig = async (newCfg: SequenceConfig & { jobName: string }) => {
+    if (isRunning) {
+      showToast('No se puede cambiar el tendido durante una adquisición activa.', 'warning');
+      return;
+    }
+    if (currentIndex > 0 && currentIndex < totalPoints) {
+      setPendingConfigOverwrite(newCfg);
+      return;
+    }
+    await executeSaveConfig(newCfg);
   };
 
   const handleAddNote = (note: Omit<FieldNote, 'id' | 'timestamp'>) => {
@@ -1303,9 +1485,9 @@ export default function App() {
 
   const handleApplyRollAlong = async (newJobName: string, shiftElectrodes: number, x0OffsetM: number) => {
     const updated = { ...config, jobName: newJobName, x0OffsetM };
-    await handleSaveConfig(updated);
+    await executeSaveConfig(updated);
     showToast(
-      `✓ Roll-Along configurado: ${newJobName} (+${shiftElectrodes} electrodos · x₀=${x0OffsetM} m en .z2d/.dat).`,
+      `✓ Roll-Along configurado: ${newJobName} (+${shiftElectrodes} electrodos · x₀=${x0OffsetM} m en .z2d/.dat). Re-ejecute QC Picas.`,
       'success'
     );
   };
@@ -1318,35 +1500,35 @@ export default function App() {
 
   return (
     <div
-      className={`h-[100dvh] w-full max-h-[100dvh] flex flex-col overflow-hidden select-none transition-colors font-sans ${
+      className={`h-full w-full max-h-[100dvh] flex flex-col overflow-hidden select-none transition-colors font-sans ${
         isSunlightMode ? 'bg-[#f8fafc] text-black' : 'bg-[#06090f] text-[#dce7f5]'
       }`}
     >
-      {/* 1. Slim Glove-Ready Header (>=48px targets, >=14px text, single E-STOP) */}
+      {/* 1. Slim Glove-Ready Header (safe-area aware, zero horizontal overflow down to 320px) */}
       <header
-        className={`min-h-[56px] px-2 sm:px-4 py-1 flex items-center justify-between border-b shrink-0 z-30 transition-colors shadow-sm relative ${
+        className={`min-h-[44px] sm:min-h-[50px] pt-[max(0.2rem,env(safe-area-inset-top,0px))] pb-1 px-1.5 sm:px-3 flex items-center justify-between gap-1 sm:gap-1.5 border-b shrink-0 z-30 transition-colors shadow-sm relative min-w-0 ${
           isSunlightMode
             ? 'bg-white border-black text-black'
             : 'bg-gradient-to-r from-[#0a101b] via-[#0e1726] to-[#0a101b] border-[#18273e] text-white'
         }`}
       >
         {/* Brand & Link Status Tag */}
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-1 sm:gap-2 min-w-0">
           <div
-            className={`px-2.5 py-1.5 rounded-lg flex items-center gap-1.5 font-mono font-black text-sm border tracking-wider ${
+            className={`px-1.5 sm:px-2 py-1 rounded-lg flex items-center gap-1 font-mono font-black text-xs sm:text-sm border tracking-wider shrink-0 ${
               isSunlightMode
                 ? 'bg-black text-white border-black'
                 : 'bg-sky-900/50 text-sky-200 border-sky-400/50'
             }`}
           >
-            <span className="w-2 h-2 rounded-full bg-cyan-400 animate-pulse" />
+            <span className="w-2 h-2 rounded-full bg-cyan-400 animate-pulse shrink-0" />
             <span>ERT/IP</span>
           </div>
 
           <button
             type="button"
             onClick={toggleConnection}
-            className={`min-h-[48px] flex items-center gap-2 px-3 py-1.5 rounded-lg text-sm font-mono font-bold border transition-all cursor-pointer ${
+            className={`min-h-[38px] sm:min-h-[42px] flex items-center gap-1.5 px-2 sm:px-3 py-1 rounded-lg text-xs sm:text-sm font-mono font-bold border transition-all cursor-pointer shrink-0 ${
               instrument.state === 'OFFLINE_BUFFERING'
                 ? isSunlightMode
                   ? 'bg-amber-200 text-black border-black'
@@ -1363,12 +1545,12 @@ export default function App() {
           >
             {instrument.connected ? (
               <>
-                <Wifi className={`w-4 h-4 ${isSunlightMode ? 'text-emerald-800' : 'text-emerald-400'}`} />
+                <Wifi className={`w-4 h-4 shrink-0 ${isSunlightMode ? 'text-emerald-800' : 'text-emerald-400'}`} />
                 <span className="hidden sm:inline">{instrument.rssiDbm} dBm</span>
               </>
             ) : (
               <>
-                <WifiOff className={`w-4 h-4 ${isSunlightMode ? 'text-rose-800' : 'text-rose-400'}`} />
+                <WifiOff className={`w-4 h-4 shrink-0 ${isSunlightMode ? 'text-rose-800' : 'text-rose-400'}`} />
                 <span className="hidden sm:inline">
                   {instrument.state === 'OFFLINE_BUFFERING' ? 'BUFFER' : 'Sin Enlace'}
                 </span>
@@ -1378,48 +1560,63 @@ export default function App() {
         </div>
 
         {/* Compact Telemetry Summary (Desktop/Tablet >= lg) */}
-        <div className="hidden lg:flex items-center gap-4 text-sm font-mono font-bold">
-          <div className="flex items-center gap-1.5">
+        <div className="hidden lg:flex items-center gap-3 text-sm font-mono font-bold min-w-0">
+          <div className="flex items-center gap-1.5 whitespace-nowrap">
             <Activity className={`w-4 h-4 ${isSunlightMode ? 'text-blue-800' : 'text-cyan-400'}`} />
             <span>
               {instrument.state} · {instrument.progress}%
             </span>
           </div>
           <span className="opacity-30">│</span>
-          <div className="flex items-center gap-1.5">
+          <div className="flex items-center gap-1.5 whitespace-nowrap">
             <BatteryMedium className={`w-4 h-4 ${isSunlightMode ? 'text-emerald-800' : 'text-emerald-400'}`} />
             <span>{instrument.batteryPct}%</span>
           </div>
           <span className="opacity-30">│</span>
-          <div className="flex items-center gap-1.5">
+          <div className="flex items-center gap-1.5 whitespace-nowrap">
             <Zap className={`w-4 h-4 ${isSunlightMode ? 'text-amber-800' : 'text-amber-400'}`} />
             <span>TX ≤ 84 W · 420 V</span>
           </div>
         </div>
 
         {/* Right Controls: ABORTAR (sw) + Sunlight/Night + Tools Popover */}
-        <div className="flex items-center gap-2 text-sm font-mono shrink-0">
+        <div className="flex items-center gap-1 sm:gap-1.5 text-xs sm:text-sm font-mono shrink-0">
           <button
             type="button"
             onClick={handleEmergencyStop}
-            className="min-h-[48px] px-3.5 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white font-black text-sm flex items-center gap-1.5 border-2 border-red-900 dark:border-red-300 shadow cursor-pointer shrink-0"
-            title="ABORTAR (sw): Envía parada inmediata a 0 V. El corte físico definitivo recae en el pulsador E-STOP del equipo."
+            disabled={estopState === 'sending'}
+            className={`min-h-[38px] sm:min-h-[42px] px-2 sm:px-3 py-1 rounded-xl font-black text-xs sm:text-sm flex items-center gap-1 border-2 shadow cursor-pointer shrink-0 ${
+              estopState === 'unconfirmed'
+                ? 'bg-amber-600 hover:bg-amber-700 text-black border-black animate-pulse'
+                : 'bg-red-600 hover:bg-red-700 text-white border-red-900 dark:border-red-300'
+            }`}
+            title="ABORTAR (sw): Envía parada inmediata a 0 V (depende del enlace; corte físico definitivo en pulsador E-STOP)."
           >
-            <AlertOctagon className="w-4 h-4 fill-current shrink-0" />
-            <span>ABORTAR (sw)</span>
+            <AlertOctagon className="w-3.5 h-3.5 sm:w-4 sm:h-4 fill-current shrink-0" />
+            <span className="whitespace-nowrap">
+              {estopState === 'sending' ? (
+                'ENVIANDO...'
+              ) : estopState === 'unconfirmed' ? (
+                'SIN CONF.'
+              ) : (
+                <>
+                  ABORTAR<span className="hidden min-[390px]:inline"> (sw)</span>
+                </>
+              )}
+            </span>
           </button>
 
           <button
             type="button"
             onClick={() => setIsSunlightMode(!isSunlightMode)}
-            className={`min-h-[48px] flex items-center gap-1.5 px-3 py-2 rounded-xl border font-bold text-sm cursor-pointer transition-all shrink-0 ${
+            className={`min-h-[38px] sm:min-h-[42px] flex items-center gap-1.5 px-2 sm:px-3 py-1 rounded-xl border font-bold text-xs sm:text-sm cursor-pointer transition-all shrink-0 ${
               isSunlightMode
                 ? 'bg-amber-300 text-black border-black'
                 : 'bg-[#101b2c] text-amber-300 border-amber-500/40 hover:bg-[#182942]'
             }`}
             title="Alternar tema Sol / Noche"
           >
-            {isSunlightMode ? <Sun className="w-4 h-4 text-black" /> : <Moon className="w-4 h-4 text-amber-400" />}
+            {isSunlightMode ? <Sun className="w-4 h-4 text-black shrink-0" /> : <Moon className="w-4 h-4 text-amber-400 shrink-0" />}
             <span className="hidden sm:inline">{isSunlightMode ? 'Sol' : 'Noche'}</span>
           </button>
 
@@ -1427,7 +1624,7 @@ export default function App() {
             <button
               type="button"
               onClick={() => setShowUtilitiesPopover((v) => !v)}
-              className={`min-h-[48px] flex items-center gap-1.5 px-3 py-2 rounded-xl border font-bold text-sm cursor-pointer transition-colors shrink-0 ${
+              className={`min-h-[38px] sm:min-h-[42px] flex items-center gap-1.5 px-2 sm:px-3 py-1 rounded-xl border font-bold text-xs sm:text-sm cursor-pointer transition-colors shrink-0 ${
                 showUtilitiesPopover || isStormAlertActive
                   ? isSunlightMode
                     ? 'bg-black text-white border-black'
@@ -1441,13 +1638,13 @@ export default function App() {
               <Wrench className="w-4 h-4 shrink-0" />
               <span className="hidden md:inline">Herramientas</span>
               {(isStormAlertActive || fieldNotes.length > 0) && (
-                <span className="w-2 h-2 rounded-full bg-amber-500 inline-block" />
+                <span className="w-2 h-2 rounded-full bg-amber-500 inline-block shrink-0" />
               )}
             </button>
 
             {showUtilitiesPopover && (
               <div
-                className={`absolute right-0 top-[calc(100%+6px)] w-80 max-h-[80vh] overflow-y-auto rounded-2xl border p-3 shadow-2xl z-50 flex flex-col gap-2 font-mono text-sm ${
+                className={`absolute right-0 top-[calc(100%+6px)] w-[min(20rem,calc(100vw-1rem))] max-h-[75dvh] overflow-y-auto rounded-2xl border p-3 shadow-2xl z-50 flex flex-col gap-2 font-mono text-sm ${
                   isSunlightMode ? 'bg-white border-black text-black' : 'bg-[#0b1322] border-[#294369] text-white'
                 }`}
               >
@@ -1467,7 +1664,7 @@ export default function App() {
                   onClick={async () => {
                     setShowUtilitiesPopover(false);
                     try {
-                      const res = await fetch(`/api/instrument/preflight-check?vbatMinV=${encodeURIComponent(vbatMinV)}`);
+                      const res = await apiFetch(`/api/instrument/preflight-check?vbatMinV=${encodeURIComponent(vbatMinV)}`);
                       const data = await res.json();
                       setPreFlightData(data);
                     } catch (e) {
@@ -1659,63 +1856,67 @@ export default function App() {
       {/* Permanent Simulator Banner + Simulated Hardware Switches when SimDriver is active */}
       {isSimMode && (
         <div
-          className={`px-3 py-1.5 text-xs sm:text-sm font-mono font-bold flex flex-wrap items-center justify-between gap-2 border-b shrink-0 z-30 ${
+          className={`px-2 sm:px-3 py-0.5 text-[11px] sm:text-xs font-mono font-bold flex flex-wrap items-center justify-between gap-1 border-b shrink-0 z-30 ${
             isSunlightMode
               ? 'bg-amber-300 text-black border-black'
               : 'bg-amber-950/90 text-amber-200 border-amber-500/60'
           }`}
           role="status"
         >
-          <div className="flex items-center gap-2">
-            <span className="px-2 py-0.5 rounded bg-black text-amber-300 text-xs font-black uppercase tracking-wider shrink-0">
-              SIMULADOR
+          <div className="flex items-center gap-1.5 shrink-0">
+            <span className="px-1.5 py-0.5 rounded bg-black text-amber-300 text-[10px] sm:text-[11px] font-black uppercase tracking-wider shrink-0">
+              <span className="sm:hidden">SIM</span>
+              <span className="hidden sm:inline">SIMULADOR</span>
             </span>
-            <span>
+            <span className="hidden md:inline">
               Driver: {instrument.driver || 'SimDriver'} · Datos sintéticos de prueba
               {instrument.driverEnvConfigured === false ? ' (ERT_DRIVER no configurado → fallback sim)' : ''}
             </span>
           </div>
 
           {driverCapabilities?.simPhysicalPanel && (
-            <div className="flex flex-wrap items-center gap-1.5">
+            <div className="flex flex-wrap items-center gap-1 shrink-0">
               <button
                 type="button"
                 disabled={isTogglingSimSwitch}
                 onClick={() => handleToggleSimPhysical({ armed: !isHardwareArmed })}
-                className={`min-h-[36px] px-2.5 py-1 rounded-lg border text-xs font-black cursor-pointer transition-colors ${
+                className={`min-h-[28px] sm:min-h-[30px] px-1.5 sm:px-2 py-0.5 rounded-md border text-[11px] sm:text-xs font-black cursor-pointer transition-colors shrink-0 ${
                   isHardwareArmed
                     ? 'bg-emerald-600 text-white border-black'
                     : 'bg-white/90 text-black border-black hover:bg-white'
                 }`}
                 title="Simular interruptor físico ENABLE TX (ADuM4223)"
               >
-                ENABLE TX: {isHardwareArmed ? 'ARMADO' : 'OFF'}
+                <span className="sm:hidden">TX:{isHardwareArmed ? 'ON' : 'OFF'}</span>
+                <span className="hidden sm:inline">ENABLE TX: {isHardwareArmed ? 'ARMADO' : 'OFF'}</span>
               </button>
               <button
                 type="button"
                 disabled={isTogglingSimSwitch}
                 onClick={() => handleToggleSimPhysical({ estop: !isEstopActive })}
-                className={`min-h-[36px] px-2.5 py-1 rounded-lg border text-xs font-black cursor-pointer transition-colors ${
+                className={`min-h-[28px] sm:min-h-[30px] px-1.5 sm:px-2 py-0.5 rounded-md border text-[11px] sm:text-xs font-black cursor-pointer transition-colors shrink-0 ${
                   isEstopActive
                     ? 'bg-red-600 text-white border-black animate-pulse'
                     : 'bg-white/90 text-black border-black hover:bg-white'
                 }`}
                 title="Simular pulsador físico E-STOP GPIO"
               >
-                E-STOP: {isEstopActive ? 'ACTIVO' : 'LIBRE'}
+                <span className="sm:hidden">ESTOP:{isEstopActive ? 'ACT' : 'OK'}</span>
+                <span className="hidden sm:inline">E-STOP: {isEstopActive ? 'ACTIVO' : 'LIBRE'}</span>
               </button>
               <button
                 type="button"
                 disabled={isTogglingSimSwitch}
                 onClick={() => handleToggleSimPhysical({ localConfirmed: !isLocalConfirmed })}
-                className={`min-h-[36px] px-2.5 py-1 rounded-lg border text-xs font-black cursor-pointer transition-colors ${
+                className={`min-h-[28px] sm:min-h-[30px] px-1.5 sm:px-2 py-0.5 rounded-md border text-[11px] sm:text-xs font-black cursor-pointer transition-colors shrink-0 ${
                   isLocalConfirmed
                     ? 'bg-cyan-700 text-white border-black'
                     : 'bg-white/90 text-black border-black hover:bg-white'
                 }`}
                 title="Simular botón físico de confirmación local para I > 50 mA (M-05)"
               >
-                Conf. &gt;50mA: {isLocalConfirmed ? 'OK' : 'NO'}
+                <span className="sm:hidden">&gt;50mA:{isLocalConfirmed ? 'OK' : 'NO'}</span>
+                <span className="hidden sm:inline">Conf. &gt;50mA: {isLocalConfirmed ? 'OK' : 'NO'}</span>
               </button>
             </div>
           )}
@@ -1793,7 +1994,11 @@ export default function App() {
                 : 'bg-[#0d1c30] text-cyan-200 border-cyan-400 shadow-cyan-950/70 ring-1 ring-cyan-500/30'
             }`}
           >
-            <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-400" />
+            {toast.type === 'warning' ? (
+              <AlertTriangle className={`w-4 h-4 shrink-0 ${isSunlightMode ? 'text-amber-800' : 'text-amber-400'}`} />
+            ) : (
+              <CheckCircle2 className={`w-4 h-4 shrink-0 ${isSunlightMode ? 'text-emerald-800' : 'text-emerald-400'}`} />
+            )}
             <span className="flex-1">{toast.message}</span>
             <button onClick={() => setToast(null)} className="p-0.5 hover:opacity-75 shrink-0 cursor-pointer">
               <X className="w-3.5 h-3.5" />
@@ -1802,17 +2007,17 @@ export default function App() {
         </div>
       )}
 
-      {/* 2. Main Executive Stage (Fitted 100% viewport) */}
-      <div className="flex-1 min-h-0 flex flex-col p-1 sm:p-2 overflow-hidden">
+      {/* 2. Main Executive Stage (Fitted 100% viewport; scrolls visibly only on ultra-short viewports) */}
+      <div className="flex-1 min-h-0 flex flex-col p-1 sm:p-1.5 overflow-hidden">
         {activeTab === 'survey' && (
-          <div className="flex-1 min-h-0 flex flex-col gap-1.5 overflow-hidden">
-            {/* Top Command Context Bar (>=14px) */}
+          <div className="flex-1 min-h-0 flex flex-col gap-1 sm:gap-1.5 overflow-y-auto overflow-x-hidden">
+            {/* Top Command Context Bar */}
             <div
-              className={`px-3 py-1.5 rounded-xl border flex items-center justify-between text-sm font-mono shrink-0 shadow-sm gap-2 overflow-hidden ${
+              className={`px-2 py-0.5 sm:py-1 rounded-xl border flex flex-wrap items-center justify-between text-xs sm:text-sm font-mono shrink-0 shadow-sm gap-x-2 gap-y-0.5 ${
                 isSunlightMode ? 'bg-white border-black text-black' : 'bg-[#0a101b] border-[#18273e] text-white'
               }`}
             >
-              <div className="flex items-center gap-2 min-w-0">
+              <div className="flex items-center gap-1.5 min-w-0">
                 <span className={`font-extrabold tracking-tight truncate ${isSunlightMode ? 'text-blue-900' : 'text-cyan-400'}`}>
                   {config.jobName}
                 </span>
@@ -1822,49 +2027,57 @@ export default function App() {
                 </span>
               </div>
 
-              <div className="flex items-center gap-2.5 shrink-0">
+              <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                {telemetryAgeSec !== null && telemetryAgeSec >= 10 && (
+                  <span
+                    className="px-1.5 py-0.5 rounded-md bg-amber-500 text-black border border-black text-[11px] font-black shrink-0"
+                    title={`Última telemetría recibida hace ${telemetryAgeSec} s`}
+                  >
+                    OBSOLETO ({telemetryAgeSec}s)
+                  </span>
+                )}
                 {isEstopActive ? (
                   <span
-                    className="min-h-[40px] px-2.5 py-1 rounded-lg text-sm font-black border border-black bg-red-600 text-white flex items-center gap-1.5 shrink-0"
+                    className="min-h-[28px] sm:min-h-[32px] px-2 py-0.5 rounded-lg text-xs font-black border border-black bg-red-600 text-white flex items-center gap-1 shrink-0"
                     title="E-STOP físico activado en hardware (gate-drivers cortados a 0 V)"
                   >
-                    <AlertOctagon className="w-4 h-4" />
+                    <AlertOctagon className="w-3.5 h-3.5 shrink-0" />
                     <span>E-STOP FÍSICO</span>
                   </span>
                 ) : isHardwareArmed ? (
                   <span
-                    className={`min-h-[40px] px-2.5 py-1 rounded-lg text-sm font-bold border flex items-center gap-1.5 shrink-0 ${
+                    className={`min-h-[28px] sm:min-h-[32px] px-2 py-0.5 rounded-lg text-xs font-bold border flex items-center gap-1 shrink-0 ${
                       isSunlightMode
                         ? 'bg-amber-200 text-black border-black'
                         : 'bg-amber-500/20 text-amber-300 border-amber-400/60'
                     }`}
                     title="Armado físico reportado por el equipo (status.armed === true)"
                   >
-                    <Zap className="w-4 h-4" />
+                    <Zap className="w-3.5 h-3.5 shrink-0" />
                     <span>ARMADO HW ({instrument.vbusV ? `${instrument.vbusV} V` : '420 V'})</span>
                   </span>
                 ) : (
                   <button
                     type="button"
                     onClick={() => showToast('El armado del transmisor es físico (ENABLE TX en equipo).', 'info')}
-                    className={`min-h-[40px] px-2.5 py-1 rounded-lg text-sm font-bold border flex items-center gap-1.5 cursor-pointer shrink-0 ${
+                    className={`min-h-[28px] sm:min-h-[32px] px-2 py-0.5 rounded-lg text-xs font-bold border flex items-center gap-1 cursor-pointer shrink-0 ${
                       isSunlightMode
                         ? 'bg-slate-100 text-slate-900 border-black'
                         : 'bg-[#111c2e] text-slate-200 border-slate-600'
                     }`}
                     title="Estado de solo lectura: desarmado físicamente (0 V)"
                   >
-                    <Shield className="w-4 h-4" />
+                    <Shield className="w-3.5 h-3.5 shrink-0" />
                     <span>DESARMADO HW (0 V)</span>
                   </button>
                 )}
 
                 <span className="opacity-40">│</span>
-                <span className="font-bold">
+                <span className="font-bold whitespace-nowrap">
                   {progressPct}% ({currentIndex}/{totalPoints})
                 </span>
                 <span className="hidden md:inline opacity-40">│</span>
-                <span className="hidden md:inline font-bold">
+                <span className="hidden md:inline font-bold whitespace-nowrap">
                   Repetibilidad: {avgError}%
                 </span>
               </div>
@@ -1911,9 +2124,9 @@ export default function App() {
               onChangeVbatMinV={setVbatMinV}
             />
 
-            {/* §3.3 State-Driven Bottom Control Strip (Primary >= 64px) */}
+            {/* §3.3 State-Driven Bottom Control Strip */}
             <div
-              className={`p-2 rounded-xl border flex flex-col gap-2 shrink-0 shadow-lg ${
+              className={`p-1 sm:p-1.5 rounded-xl border flex flex-col gap-1 shrink-0 shadow-lg ${
                 isSunlightMode ? 'bg-white border-black text-black' : 'bg-[#09101a] border-[#18273e] text-white'
               }`}
             >
@@ -1945,21 +2158,21 @@ export default function App() {
 
                 if (isOfflineBuffering) {
                   return (
-                    <div className="flex flex-col sm:flex-row items-stretch gap-2 w-full">
+                    <div className="flex flex-wrap sm:flex-nowrap items-stretch gap-1.5 w-full">
                       <button
                         type="button"
                         onClick={() => connectWithHost(instrument.ip || manualIpInput)}
-                        className={`flex-1 min-h-[64px] px-4 py-3 rounded-xl text-base font-black border flex items-center justify-center gap-2 cursor-pointer ${
+                        className={`flex-1 min-w-[140px] min-h-[44px] sm:min-h-[48px] px-3 py-1.5 rounded-xl text-xs sm:text-sm font-black border flex items-center justify-center gap-1.5 cursor-pointer ${
                           isSunlightMode
                             ? 'bg-amber-400 hover:bg-amber-500 text-black border-black'
                             : 'bg-amber-600 hover:bg-amber-500 text-black border-amber-300'
                         }`}
                       >
-                        <RefreshCw className="w-5 h-5" />
+                        <RefreshCw className="w-4 h-4 shrink-0" />
                         <span>Reconectar</span>
                       </button>
                       <div
-                        className={`min-h-[64px] px-4 py-3 rounded-xl border text-sm font-mono font-bold flex items-center justify-center text-center ${
+                        className={`min-h-[40px] sm:min-h-[48px] px-3 py-1.5 rounded-xl border text-xs font-mono font-bold flex items-center justify-center text-center ${
                           isSunlightMode
                             ? 'bg-rose-100 border-black text-rose-950'
                             : 'bg-rose-950/60 border-rose-500/60 text-rose-200'
@@ -1973,29 +2186,29 @@ export default function App() {
 
                 if (isDisconnected) {
                   return (
-                    <div className="flex flex-col sm:flex-row items-stretch gap-2 w-full">
+                    <div className="flex flex-wrap sm:flex-nowrap items-stretch gap-1.5 w-full">
                       <button
                         type="button"
                         onClick={() => connectWithHost()}
-                        className={`flex-1 min-h-[64px] px-4 py-3 rounded-xl text-base font-black border flex items-center justify-center gap-2 cursor-pointer ${
+                        className={`flex-1 min-w-[130px] min-h-[44px] sm:min-h-[48px] px-3 py-1.5 rounded-xl text-xs sm:text-sm font-black border flex items-center justify-center gap-1.5 cursor-pointer ${
                           isSunlightMode
                             ? 'bg-emerald-700 hover:bg-emerald-800 text-white border-black'
                             : 'bg-emerald-600 hover:bg-emerald-500 text-white border-emerald-400'
                         }`}
                       >
-                        <Wifi className="w-5 h-5" />
+                        <Wifi className="w-4 h-4 shrink-0" />
                         <span>Conectar</span>
                       </button>
                       <button
                         type="button"
                         onClick={() => setShowManualIpModal(true)}
-                        className={`min-h-[64px] px-4 py-3 rounded-xl text-sm font-mono font-bold border flex items-center justify-center gap-2 cursor-pointer ${
+                        className={`min-h-[42px] sm:min-h-[48px] px-3 py-1.5 rounded-xl text-xs font-mono font-bold border flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap ${
                           isSunlightMode
                             ? 'bg-slate-100 hover:bg-slate-200 text-black border-black'
                             : 'bg-[#101b2c] hover:bg-[#182840] text-cyan-200 border-[#263f63]'
                         }`}
                       >
-                        <Globe className="w-4 h-4" />
+                        <Globe className="w-4 h-4 shrink-0" />
                         <span>IP manual 192.168.4.1</span>
                       </button>
                     </div>
@@ -2004,29 +2217,29 @@ export default function App() {
 
                 if (isRunning) {
                   return (
-                    <div className="flex flex-col sm:flex-row items-stretch gap-2 w-full">
+                    <div className="flex flex-wrap sm:flex-nowrap items-stretch gap-1.5 w-full">
                       <button
                         type="button"
                         onClick={requestStopSurvey}
-                        className={`flex-1 min-h-[64px] px-4 py-3 rounded-xl text-base font-black border flex items-center justify-center gap-2 cursor-pointer ${
+                        className={`flex-1 min-w-[140px] min-h-[44px] sm:min-h-[48px] px-3 py-1.5 rounded-xl text-xs sm:text-sm font-black border flex items-center justify-center gap-1.5 cursor-pointer ${
                           isSunlightMode
                             ? 'bg-rose-700 hover:bg-rose-800 text-white border-black'
                             : 'bg-rose-700 hover:bg-rose-600 text-white border-rose-400'
                         }`}
                       >
-                        <Square className="w-5 h-5 fill-current" />
+                        <Square className="w-4 h-4 fill-current shrink-0" />
                         <span>ABORTAR (sw)</span>
                       </button>
                       <button
                         type="button"
                         onClick={() => setIsFieldNotesOpen(true)}
-                        className={`min-h-[64px] px-4 py-3 rounded-xl text-sm font-bold border flex items-center justify-center gap-2 cursor-pointer ${
+                        className={`min-h-[42px] sm:min-h-[48px] px-3 py-1.5 rounded-xl text-xs sm:text-sm font-bold border flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap ${
                           isSunlightMode
                             ? 'bg-slate-100 hover:bg-slate-200 text-black border-black'
                             : 'bg-[#101b2c] hover:bg-[#182840] text-slate-100 border-[#263f63]'
                         }`}
                       >
-                        <BookOpen className="w-4 h-4" />
+                        <BookOpen className="w-4 h-4 shrink-0" />
                         <span>Nota rápida ({fieldNotes.length})</span>
                       </button>
                     </div>
@@ -2035,41 +2248,41 @@ export default function App() {
 
                 if (isCompleted) {
                   return (
-                    <div className="flex flex-col sm:flex-row items-stretch gap-2 w-full">
+                    <div className="flex flex-wrap sm:flex-nowrap items-stretch gap-1.5 w-full">
                       <button
                         type="button"
                         onClick={handleDirectExportZ2D}
-                        className={`flex-1 min-h-[64px] px-4 py-3 rounded-xl text-base font-black border flex items-center justify-center gap-2 cursor-pointer ${
+                        className={`flex-1 min-w-[140px] min-h-[44px] sm:min-h-[48px] px-3 py-1.5 rounded-xl text-xs sm:text-sm font-black border flex items-center justify-center gap-1.5 cursor-pointer ${
                           isSunlightMode
                             ? 'bg-blue-700 hover:bg-blue-800 text-white border-black'
                             : 'bg-blue-600 hover:bg-blue-500 text-white border-blue-400'
                         }`}
                       >
-                        <Download className="w-5 h-5" />
+                        <Download className="w-4 h-4 shrink-0" />
                         <span>Exportar .z2d</span>
                       </button>
                       <button
                         type="button"
                         onClick={() => setIsRollAlongOpen(true)}
-                        className={`min-h-[64px] px-4 py-3 rounded-xl text-sm font-bold border flex items-center justify-center gap-2 cursor-pointer ${
+                        className={`min-h-[42px] sm:min-h-[48px] px-3 py-1.5 rounded-xl text-xs sm:text-sm font-bold border flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap ${
                           isSunlightMode
                             ? 'bg-slate-100 hover:bg-slate-200 text-black border-black'
                             : 'bg-[#101b2c] hover:bg-[#182840] text-blue-200 border-[#263f63]'
                         }`}
                       >
-                        <RefreshCw className="w-4 h-4" />
+                        <RefreshCw className="w-4 h-4 shrink-0" />
                         <span>Roll-Along</span>
                       </button>
                       <button
                         type="button"
                         onClick={() => setShowNewMeasurementConfirmModal(true)}
-                        className={`min-h-[64px] px-4 py-3 rounded-xl text-sm font-bold border flex items-center justify-center gap-2 cursor-pointer ${
+                        className={`min-h-[42px] sm:min-h-[48px] px-3 py-1.5 rounded-xl text-xs sm:text-sm font-bold border flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap ${
                           isSunlightMode
                             ? 'bg-amber-100 hover:bg-amber-200 text-black border-black'
                             : 'bg-[#1f1911] hover:bg-[#2d2418] text-amber-200 border-amber-500/50'
                         }`}
                       >
-                        <RotateCcw className="w-4 h-4" />
+                        <RotateCcw className="w-4 h-4 shrink-0" />
                         <span>Nueva medición</span>
                       </button>
                     </div>
@@ -2078,16 +2291,22 @@ export default function App() {
 
                 if (isArmedReady) {
                   return (
-                    <div className="flex flex-col sm:flex-row items-stretch gap-2 w-full">
+                    <div className="flex flex-wrap sm:flex-nowrap items-stretch gap-1.5 w-full">
                       <button
                         type="button"
-                        onClick={requestStartSurvey}
+                        onClick={() => {
+                          if (holdCompletedRef.current) {
+                            holdCompletedRef.current = false;
+                            return;
+                          }
+                          requestStartSurvey();
+                        }}
                         onMouseDown={startHoldAuthorize}
                         onMouseUp={cancelHoldAuthorize}
                         onMouseLeave={cancelHoldAuthorize}
                         onTouchStart={startHoldAuthorize}
                         onTouchEnd={cancelHoldAuthorize}
-                        className={`flex-1 relative overflow-hidden min-h-[64px] px-4 py-3 rounded-xl text-base font-black border flex items-center justify-center gap-2 cursor-pointer select-none ${
+                        className={`flex-1 min-w-[150px] relative overflow-hidden min-h-[44px] sm:min-h-[48px] px-3 py-1.5 rounded-xl text-xs sm:text-sm font-black border flex items-center justify-center gap-1.5 cursor-pointer select-none ${
                           isSunlightMode
                             ? 'bg-emerald-700 hover:bg-emerald-800 text-white border-black'
                             : 'bg-emerald-600 hover:bg-emerald-500 text-white border-emerald-400'
@@ -2099,7 +2318,7 @@ export default function App() {
                             className="absolute inset-0 bg-amber-300/35 transition-all pointer-events-none"
                           />
                         )}
-                        <Play className="w-5 h-5 fill-current" />
+                        <Play className="w-4 h-4 fill-current shrink-0" />
                         <span>{isHoldingAuth ? `Autorizando inicio · ${holdAuthProgress}%` : 'Autorizar inicio'}</span>
                       </button>
                       {currentIndex > 0 && (
@@ -2108,13 +2327,13 @@ export default function App() {
                             <button
                               type="button"
                               onClick={handleStepSurvey}
-                              className={`min-h-[64px] px-4 py-3 rounded-xl text-sm font-bold border flex items-center justify-center gap-2 cursor-pointer ${
+                              className={`min-h-[42px] sm:min-h-[48px] px-3 py-1.5 rounded-xl text-xs sm:text-sm font-bold border flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap ${
                                 isSunlightMode
                                   ? 'bg-slate-100 hover:bg-slate-200 text-black border-black'
                                   : 'bg-[#101b2c] hover:bg-[#182840] text-slate-100 border-[#263f63]'
                               }`}
                             >
-                              <StepForward className="w-4 h-4" />
+                              <StepForward className="w-4 h-4 shrink-0" />
                               <span>+1</span>
                             </button>
                           )}
@@ -2122,13 +2341,13 @@ export default function App() {
                             <button
                               type="button"
                               onClick={() => setShowRemeasureModal(true)}
-                              className={`min-h-[64px] px-4 py-3 rounded-xl text-sm font-bold border flex items-center justify-center gap-2 cursor-pointer ${
+                              className={`min-h-[42px] sm:min-h-[48px] px-3 py-1.5 rounded-xl text-xs sm:text-sm font-bold border flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap ${
                                 isSunlightMode
                                   ? 'bg-amber-100 hover:bg-amber-200 text-black border-black'
                                   : 'bg-[#1e1a14] hover:bg-[#2b241c] text-amber-200 border-amber-500/50'
                               }`}
                             >
-                              <RotateCcw className="w-4 h-4" />
+                              <RotateCcw className="w-4 h-4 shrink-0" />
                               <span>Remedir</span>
                             </button>
                           )}
@@ -2140,31 +2359,31 @@ export default function App() {
 
                 // State CONECTADO (QC pending or waiting for physical ENABLE TX / E-STOP release / local confirm)
                 return (
-                  <div className="flex flex-col sm:flex-row items-stretch gap-2 w-full">
+                  <div className="flex flex-wrap sm:flex-nowrap items-stretch gap-1.5 w-full">
                     {!isQcPassed ? (
                       <button
                         type="button"
                         onClick={() => setActiveTab('contact')}
-                        className={`flex-1 min-h-[64px] px-4 py-3 rounded-xl text-base font-black border flex items-center justify-center gap-2 cursor-pointer ${
+                        className={`flex-1 min-w-[140px] min-h-[44px] sm:min-h-[48px] px-3 py-1.5 rounded-xl text-xs sm:text-sm font-black border flex items-center justify-center gap-1.5 cursor-pointer ${
                           isSunlightMode
                             ? 'bg-amber-300 hover:bg-amber-400 text-black border-black'
                             : 'bg-amber-600 hover:bg-amber-500 text-black border-amber-300'
                         }`}
                       >
-                        <Activity className="w-5 h-5" />
+                        <Activity className="w-4 h-4 shrink-0" />
                         <span>Test de contacto</span>
                       </button>
                     ) : (
                       <button
                         type="button"
                         onClick={requestStartSurvey}
-                        className={`flex-1 min-h-[64px] px-4 py-3 rounded-xl text-base font-black border flex items-center justify-center gap-2 cursor-pointer select-none ${
+                        className={`flex-1 min-w-[150px] min-h-[44px] sm:min-h-[48px] px-3 py-1.5 rounded-xl text-xs sm:text-sm font-black border flex items-center justify-center gap-1.5 cursor-pointer select-none ${
                           isSunlightMode
                             ? 'bg-black hover:bg-slate-800 text-white border-black'
                             : 'bg-amber-600 hover:bg-amber-500 text-black border-amber-300'
                         }`}
                       >
-                        <ShieldCheck className="w-5 h-5" />
+                        <ShieldCheck className="w-4 h-4 shrink-0" />
                         <span>Verificar Pre-Vuelo (7 puntos)</span>
                       </button>
                     )}
@@ -2172,13 +2391,13 @@ export default function App() {
                     <button
                       type="button"
                       onClick={() => setActiveTab('config')}
-                      className={`min-h-[64px] px-4 py-3 rounded-xl text-sm font-bold border flex items-center justify-center gap-2 cursor-pointer ${
+                      className={`min-h-[42px] sm:min-h-[48px] px-3 py-1.5 rounded-xl text-xs sm:text-sm font-bold border flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap ${
                         isSunlightMode
                           ? 'bg-slate-100 hover:bg-slate-200 text-black border-black'
                           : 'bg-[#101b2c] hover:bg-[#182840] text-slate-100 border-[#263f63]'
                       }`}
                     >
-                      <Sliders className="w-4 h-4" />
+                      <Sliders className="w-4 h-4 shrink-0" />
                       <span>Tendido</span>
                     </button>
 
@@ -2186,13 +2405,13 @@ export default function App() {
                       <button
                         type="button"
                         onClick={() => setShowRemeasureModal(true)}
-                        className={`min-h-[64px] px-4 py-3 rounded-xl text-sm font-bold border flex items-center justify-center gap-2 cursor-pointer ${
+                        className={`min-h-[42px] sm:min-h-[48px] px-3 py-1.5 rounded-xl text-xs sm:text-sm font-bold border flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap ${
                           isSunlightMode
                             ? 'bg-amber-100 hover:bg-amber-200 text-black border-black'
                             : 'bg-[#1e1a14] hover:bg-[#2b241c] text-amber-200 border-amber-500/50'
                         }`}
                       >
-                        <RotateCcw className="w-4 h-4" />
+                        <RotateCcw className="w-4 h-4 shrink-0" />
                         <span>Remedir</span>
                       </button>
                     )}
@@ -2249,16 +2468,16 @@ export default function App() {
         )}
       </div>
 
-      {/* 3. §3.3 Bottom 4-Tab Nav: Tendido -> QC Picas -> Adquisición -> Archivos (>= 58px height, >= 14px text) */}
+      {/* 3. §3.3 Bottom 4-Tab Nav: Tendido -> QC Picas -> Adquisición -> Archivos */}
       <nav
-        className={`min-h-[58px] pb-[env(safe-area-inset-bottom,0px)] px-1 sm:px-2 flex items-center justify-around border-t shrink-0 z-30 shadow-lg ${
+        className={`min-h-[46px] sm:min-h-[52px] pb-[env(safe-area-inset-bottom,0px)] px-1 sm:px-2 flex items-center justify-around border-t shrink-0 z-30 shadow-lg ${
           isSunlightMode ? 'bg-white border-black text-black' : 'bg-[#070b13] border-[#152338] text-[#8ca4c3]'
         }`}
       >
         <button
           type="button"
           onClick={() => setActiveTab('config')}
-          className={`flex flex-col items-center justify-center flex-1 min-w-0 min-h-[56px] py-1.5 text-sm font-bold transition-all cursor-pointer relative px-1 ${
+          className={`flex flex-col items-center justify-center flex-1 min-w-0 min-h-[42px] sm:min-h-[48px] py-0.5 text-xs sm:text-sm font-bold transition-all cursor-pointer relative px-1 ${
             activeTab === 'config'
               ? isSunlightMode
                 ? 'text-black bg-amber-200 border-t-4 border-black font-black'
@@ -2275,7 +2494,7 @@ export default function App() {
         <button
           type="button"
           onClick={() => setActiveTab('contact')}
-          className={`flex flex-col items-center justify-center flex-1 min-w-0 min-h-[56px] py-1.5 text-sm font-bold transition-all cursor-pointer relative px-1 ${
+          className={`flex flex-col items-center justify-center flex-1 min-w-0 min-h-[42px] sm:min-h-[48px] py-0.5 text-xs sm:text-sm font-bold transition-all cursor-pointer relative px-1 ${
             activeTab === 'contact'
               ? isSunlightMode
                 ? 'text-black bg-amber-200 border-t-4 border-black font-black'
@@ -2288,14 +2507,14 @@ export default function App() {
           <Activity className="w-4 h-4 shrink-0" />
           <span className="truncate w-full text-center">QC Picas</span>
           {contactSummary?.badElectrodes?.length > 0 && (
-            <span className="absolute top-1.5 right-2 w-2.5 h-2.5 rounded-full bg-amber-500 animate-ping" />
+            <span className="absolute top-1 right-2 w-2.5 h-2.5 rounded-full bg-amber-500 animate-ping" />
           )}
         </button>
 
         <button
           type="button"
           onClick={() => setActiveTab('survey')}
-          className={`flex flex-col items-center justify-center flex-1 min-w-0 min-h-[56px] py-1.5 text-sm font-bold transition-all cursor-pointer relative px-1 ${
+          className={`flex flex-col items-center justify-center flex-1 min-w-0 min-h-[42px] sm:min-h-[48px] py-0.5 text-xs sm:text-sm font-bold transition-all cursor-pointer relative px-1 ${
             activeTab === 'survey'
               ? isSunlightMode
                 ? 'text-black bg-amber-200 border-t-4 border-black font-black'
@@ -2312,7 +2531,7 @@ export default function App() {
         <button
           type="button"
           onClick={() => setActiveTab('files')}
-          className={`flex flex-col items-center justify-center flex-1 min-w-0 min-h-[56px] py-1.5 text-sm font-bold transition-all cursor-pointer relative px-1 ${
+          className={`flex flex-col items-center justify-center flex-1 min-w-0 min-h-[42px] sm:min-h-[48px] py-0.5 text-xs sm:text-sm font-bold transition-all cursor-pointer relative px-1 ${
             activeTab === 'files'
               ? isSunlightMode
                 ? 'text-black bg-amber-200 border-t-4 border-black font-black'
@@ -2379,7 +2598,7 @@ export default function App() {
       {showAuthorizeModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-5 bg-black/85 backdrop-blur-sm">
           <div
-            className={`w-full max-w-md rounded-2xl border p-5 shadow-2xl transition-colors font-sans flex flex-col gap-4 ${
+            className={`w-full max-w-md max-h-[92dvh] overflow-y-auto rounded-2xl border p-5 shadow-2xl transition-colors font-sans flex flex-col gap-4 ${
               isSunlightMode ? 'bg-white border-black text-black' : 'bg-[#0c1424] border-amber-500/50 text-white shadow-amber-950/40 ring-1 ring-amber-500/20'
             }`}
           >
@@ -2409,11 +2628,24 @@ export default function App() {
               <p className="font-semibold text-amber-600 dark:text-amber-300">
                 ⚠️ ADVERTENCIA: La inyección de corriente eléctrica en tomografía genera tensiones de hasta 420 V (≤ 84 W / 200 mA) con riesgo de descarga.
               </p>
-              <div className={`p-3 rounded-lg border space-y-1.5 font-mono text-[11px] ${isSunlightMode ? 'bg-slate-50 border-black' : 'bg-black/40 border-amber-500/20'}`}>
-                <div className="flex items-center gap-2 text-emerald-700 dark:text-emerald-400">
-                  <span>✓</span>
-                  <span>Personal de cuadrilla alejado del tendido de cable</span>
-                </div>
+              <div className={`p-3 rounded-lg border space-y-2 font-mono text-[11px] ${isSunlightMode ? 'bg-slate-50 border-black' : 'bg-black/40 border-amber-500/20'}`}>
+                <label className={`flex items-start gap-2.5 p-2 rounded-lg border cursor-pointer font-bold ${
+                  crewClearedConfirmed
+                    ? isSunlightMode
+                      ? 'bg-emerald-100 border-black text-emerald-950'
+                      : 'bg-emerald-950/50 border-emerald-500 text-emerald-200'
+                    : isSunlightMode
+                    ? 'bg-amber-100 border-black text-black'
+                    : 'bg-amber-950/40 border-amber-500/60 text-amber-200'
+                }`}>
+                  <input
+                    type="checkbox"
+                    checked={crewClearedConfirmed}
+                    onChange={(e) => setCrewClearedConfirmed(e.target.checked)}
+                    className="mt-0.5 w-4 h-4 accent-emerald-600 shrink-0"
+                  />
+                  <span>Confirmo en terreno que la cuadrilla está alejada del tendido de cable y picas</span>
+                </label>
                 <div className="flex items-center gap-2 text-emerald-700 dark:text-emerald-400">
                   <span>✓</span>
                   <span>Lazo C1–C2 verificado (≤ {acceptableLoopKohm} kΩ @ {config.maxCurrent ?? 200} mA)</span>
@@ -2435,14 +2667,15 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setShowAuthorizeModal(false)}
-                className="px-4 py-2 rounded-xl text-xs font-bold border border-slate-500 cursor-pointer"
+                className="min-h-[48px] px-4 py-2 rounded-xl text-xs font-bold border border-slate-500 cursor-pointer"
               >
                 Cancelar
               </button>
               <button
                 type="button"
+                disabled={!crewClearedConfirmed}
                 onClick={handleAuthorizeAndStart}
-                className="px-4 py-2 rounded-xl text-xs font-black bg-gradient-to-r from-amber-600 via-amber-500 to-yellow-600 hover:from-amber-500 hover:to-yellow-500 text-black border border-black shadow-lg cursor-pointer flex items-center gap-1.5"
+                className="min-h-[48px] px-4 py-2 rounded-xl text-xs font-black bg-gradient-to-r from-amber-600 via-amber-500 to-yellow-600 hover:from-amber-500 hover:to-yellow-500 disabled:opacity-40 disabled:cursor-not-allowed text-black border border-black shadow-lg cursor-pointer flex items-center gap-1.5"
               >
                 <Zap className="w-4 h-4 fill-current" />
                 <span>AUTORIZAR INICIO</span>
@@ -2456,7 +2689,7 @@ export default function App() {
       {showConfirmStopModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-5 bg-black/85 backdrop-blur-sm">
           <div
-            className={`w-full max-w-md rounded-2xl border p-5 shadow-2xl transition-colors font-sans flex flex-col gap-4 ${
+            className={`w-full max-w-md max-h-[92dvh] overflow-y-auto rounded-2xl border p-5 shadow-2xl transition-colors font-sans flex flex-col gap-4 ${
               isSunlightMode ? 'bg-white border-black text-black' : 'bg-[#140e16] border-rose-500/50 text-white shadow-rose-950/40 ring-1 ring-rose-500/20'
             }`}
           >
@@ -2511,7 +2744,7 @@ export default function App() {
       {showRemeasureModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-5 bg-black/85 backdrop-blur-sm">
           <div
-            className={`w-full max-w-md rounded-2xl border p-5 shadow-2xl transition-colors font-sans flex flex-col gap-4 ${
+            className={`w-full max-w-md max-h-[92dvh] overflow-y-auto rounded-2xl border p-5 shadow-2xl transition-colors font-sans flex flex-col gap-4 ${
               isSunlightMode ? 'bg-white border-black text-black' : 'bg-[#14120e] border-amber-500/50 text-white shadow-amber-950/40 ring-1 ring-amber-500/20'
             }`}
           >
@@ -2632,7 +2865,7 @@ export default function App() {
       {/* Fullscreen Start Authorization Countdown Overlay */}
       {countdownSeconds !== null && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/90 backdrop-blur-md">
-          <div className="w-full max-w-sm rounded-3xl border-2 border-amber-400 bg-[#0e1626] p-6 text-center text-white shadow-2xl flex flex-col items-center gap-4">
+          <div className="w-full max-w-sm max-h-[92dvh] overflow-y-auto rounded-3xl border-2 border-amber-400 bg-[#0e1626] p-6 text-center text-white shadow-2xl flex flex-col items-center gap-4">
             <div className="relative">
               <div className="w-24 h-24 rounded-full border-4 border-amber-400 border-t-transparent animate-spin flex items-center justify-center" />
               <div className="absolute inset-0 flex items-center justify-center font-black text-4xl text-amber-300 font-mono">
@@ -2663,7 +2896,7 @@ export default function App() {
       {showManualIpModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm">
           <div
-            className={`w-full max-w-md rounded-2xl border p-5 shadow-2xl flex flex-col gap-4 ${
+            className={`w-full max-w-md max-h-[92dvh] overflow-y-auto rounded-2xl border p-5 shadow-2xl flex flex-col gap-4 ${
               isSunlightMode ? 'bg-white border-black text-black' : 'bg-[#0c1424] border-cyan-500/50 text-white'
             }`}
           >
@@ -2744,7 +2977,7 @@ export default function App() {
                 setIsSubmittingAuth(false);
               }
             }}
-            className={`w-full max-w-md rounded-2xl border p-5 shadow-2xl flex flex-col gap-4 ${
+            className={`w-full max-w-md max-h-[92dvh] overflow-y-auto rounded-2xl border p-5 shadow-2xl flex flex-col gap-4 ${
               isSunlightMode ? 'bg-white border-black text-black' : 'bg-[#0c1424] border-amber-500/50 text-white'
             }`}
           >
@@ -2825,7 +3058,7 @@ export default function App() {
       {pendingZ2DFilename && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm">
           <div
-            className={`w-full max-w-md rounded-2xl border p-5 shadow-2xl flex flex-col gap-4 ${
+            className={`w-full max-w-md max-h-[92dvh] overflow-y-auto rounded-2xl border p-5 shadow-2xl flex flex-col gap-4 ${
               isSunlightMode ? 'bg-white border-black text-black' : 'bg-[#140e16] border-amber-500/50 text-white'
             }`}
           >
@@ -2873,7 +3106,7 @@ export default function App() {
       {showNewMeasurementConfirmModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm">
           <div
-            className={`w-full max-w-md rounded-2xl border p-5 shadow-2xl flex flex-col gap-4 ${
+            className={`w-full max-w-md max-h-[92dvh] overflow-y-auto rounded-2xl border p-5 shadow-2xl flex flex-col gap-4 ${
               isSunlightMode ? 'bg-white border-black text-black' : 'bg-[#140e16] border-amber-500/50 text-white'
             }`}
           >
@@ -2911,6 +3144,58 @@ export default function App() {
                 className="min-h-[48px] px-5 py-2 rounded-xl text-sm font-black bg-amber-500 hover:bg-amber-600 text-black border border-black cursor-pointer"
               >
                 Confirmar Nueva Medición
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Confirmation Modal before overwriting an incomplete in-progress survey via config */}
+      {pendingConfigOverwrite && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm">
+          <div
+            className={`w-full max-w-md max-h-[92dvh] overflow-y-auto rounded-2xl border p-5 shadow-2xl flex flex-col gap-4 ${
+              isSunlightMode ? 'bg-white border-black text-black' : 'bg-[#140e16] border-amber-500/50 text-white'
+            }`}
+          >
+            <div className="flex items-center justify-between border-b border-slate-500/30 pb-3">
+              <div className="flex items-center gap-2">
+                <AlertTriangle className="w-5 h-5 text-amber-500" />
+                <h3 className="text-base font-black">¿Reemplazar Secuencia con {currentIndex} Puntos Medidos?</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPendingConfigOverwrite(null)}
+                className="min-h-[48px] min-w-[48px] flex items-center justify-center rounded-xl border border-slate-500/40 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <p className="text-sm leading-relaxed">
+              Existen <strong>{currentIndex}</strong> de <strong>{totalPoints}</strong> puntos medidos en la sesión activa ({config.jobName}). Aplicar la nueva configuración reiniciará la secuencia actual en pantalla e invalidará la prueba de contacto si cambió la geometría.
+            </p>
+
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setPendingConfigOverwrite(null)}
+                className={`min-h-[48px] px-4 py-2 rounded-xl text-sm font-bold border cursor-pointer ${
+                  isSunlightMode ? 'border-black text-black hover:bg-slate-100' : 'border-slate-600 text-slate-200 hover:bg-slate-800'
+                }`}
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  const cfgToSave = pendingConfigOverwrite;
+                  setPendingConfigOverwrite(null);
+                  if (cfgToSave) await executeSaveConfig(cfgToSave);
+                }}
+                className="min-h-[48px] px-5 py-2 rounded-xl text-sm font-black bg-amber-500 hover:bg-amber-600 text-black border border-black cursor-pointer"
+              >
+                Aplicar Tendido
               </button>
             </div>
           </div>

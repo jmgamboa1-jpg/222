@@ -99,7 +99,7 @@ export function buildSessionCookieHeader(
   const forwardedProto = getHeaderString(req, 'x-forwarded-proto').split(',')[0].trim().toLowerCase();
   const isHttps = Boolean(req.secure) || forwardedProto === 'https';
   const fetchSite = getHeaderString(req, 'sec-fetch-site').trim().toLowerCase();
-  const isCrossSiteHttps = isHttps && fetchSite === 'cross-site';
+  const isCrossSiteHttps = isHttps && (fetchSite === 'cross-site' || Boolean(process.env.K_SERVICE));
 
   const parts = [
     `${SESSION_COOKIE_NAME}=${clear ? '' : encodeURIComponent(value)}`,

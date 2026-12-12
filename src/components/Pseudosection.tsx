@@ -106,6 +106,14 @@ export const Pseudosection: React.FC<PseudosectionProps> = ({
   const [showMobileLiveDrawer, setShowMobileLiveDrawer] = useState(false);
 
   const containerRef = useRef<HTMLDivElement>(null);
+  const panRef = useRef<{
+    active: boolean;
+    startX: number;
+    startY: number;
+    scrollLeft: number;
+    scrollTop: number;
+    moved: boolean;
+  }>({ active: false, startX: 0, startY: 0, scrollLeft: 0, scrollTop: 0, moved: false });
   const [dimensions, setDimensions] = useState({ width: 750, height: 280 });
 
   useEffect(() => {
@@ -117,6 +125,13 @@ export const Pseudosection: React.FC<PseudosectionProps> = ({
       setPanelTab('point');
     }
   }, [selectedPoint]);
+
+  useEffect(() => {
+    if (zoom <= 1 && containerRef.current) {
+      containerRef.current.scrollLeft = 0;
+      containerRef.current.scrollTop = 0;
+    }
+  }, [zoom]);
 
   useEffect(() => {
     const measure = () => {
@@ -296,13 +311,15 @@ export const Pseudosection: React.FC<PseudosectionProps> = ({
     return getCalibratedColor(val, colorConfig, isSunlightMode);
   };
 
-  const padLeft = dimensions.width < 500 ? 30 : 54;
-  const padRight = dimensions.width < 500 ? 14 : 44;
-  const padTop = dimensions.height < 240 ? 14 : 28;
-  const padBottom = dimensions.height < 240 ? 16 : 30;
+  const isNarrow = dimensions.width < 480;
+  const isShort = dimensions.height < 220;
+  const padLeft = isNarrow ? 38 : 54;
+  const padRight = isNarrow ? 34 : 58;
+  const padTop = isShort ? 20 : 28;
+  const padBottom = isShort ? 22 : 28;
 
-  const plotW = Math.max(100, dimensions.width - padLeft - padRight);
-  const plotH = Math.max(60, dimensions.height - padTop - padBottom);
+  const plotW = Math.max(60, dimensions.width - padLeft - padRight);
+  const plotH = Math.max(40, dimensions.height - padTop - padBottom);
 
   const scaleX = (x: number) => padLeft + (x / Math.max(10, lineLength)) * plotW;
   const scaleY = (z: number) => padTop + (z / Math.max(5, maxZ)) * plotH;
@@ -381,21 +398,101 @@ export const Pseudosection: React.FC<PseudosectionProps> = ({
     };
   }, [activeInspection, spacing, padLeft, plotW, lineLength]);
 
+  const latestPoint = lastBatch[lastBatch.length - 1] ?? points[points.length - 1] ?? null;
+  const activePoint = activeInspection ?? latestPoint;
+  const isOffline = !liveTelemetry?.connected || liveTelemetry?.state === 'OFFLINE_BUFFERING';
+  const isEstop = Boolean(liveTelemetry?.estop);
+  const isArmed = Boolean(liveTelemetry?.armed);
+  const sdOk = liveTelemetry?.sdOk !== false;
+  const sdFreeMb = liveTelemetry?.sdFreeMb;
+  const isSdLow = typeof sdFreeMb === 'number' && sdFreeMb < 50;
+  const tempC = liveTelemetry?.temperatureC;
+  const isTempHigh = typeof tempC === 'number' && tempC >= 60;
+  const vbatV = (liveTelemetry?.vbatMv ?? 12460) / 1000;
+  const isVbatLow = vbatV < vbatMinV;
+  const vbusV = liveTelemetry?.vbusV ?? 0;
+  const tapVal = liveTelemetry?.tap ?? 1;
+  const complianceMarginPct = vbusV > 0 ? Math.max(0, Math.round(((420 - vbusV) / 420) * 100)) : 100;
+  const isComplianceLow = vbusV > 0 && complianceMarginPct < 20;
+  const iMedMa = activePoint?.i ?? 0;
+  const iRelErr = iSetMa > 0 && iMedMa > 0 ? Math.abs(iMedMa - iSetMa) / iSetMa : 0;
+  const iErrPct = Number((iRelErr * 100).toFixed(1));
+  const isCurrAlert = iMedMa > 0 && (iSetMa >= 20 ? iRelErr > 0.01 : iRelErr > 0.05);
+  const effectiveVbus = vbusV > 0 ? Math.min(420, vbusV) : 420;
+  const rContactLimitKohm = (0.8 * effectiveVbus) / Math.max(1, iSetMa);
+  const qP = activePoint?.p ?? [null, null, null, null];
+  const rC1 = typeof qP[0] === 'number' && qP[0] > 0 ? contactValuesKohm[qP[0] - 1] : undefined;
+  const rC2 = typeof qP[1] === 'number' && qP[1] > 0 ? contactValuesKohm[qP[1] - 1] : undefined;
+  const rP1 = typeof qP[2] === 'number' && qP[2] > 0 ? contactValuesKohm[qP[2] - 1] : undefined;
+  const rP2 = typeof qP[3] === 'number' && qP[3] > 0 ? contactValuesKohm[qP[3] - 1] : undefined;
+  const rLoopC1C2 =
+    typeof rC1 === 'number' || typeof rC2 === 'number'
+      ? Number(((rC1 ?? 0) + (rC2 ?? 0)).toFixed(2))
+      : undefined;
+  const isContactHigh =
+    (typeof rLoopC1C2 === 'number' && rLoopC1C2 > rContactLimitKohm) ||
+    [rC1, rC2, rP1, rP2].some((v) => typeof v === 'number' && v > rContactLimitKohm / 2);
+  const deltaVMv = activePoint?.v ?? 0;
+  const isDeltaVLow = activePoint !== null && Math.abs(deltaVMv) < 0.1;
+  const isDeltaVClip = Math.abs(deltaVMv) > 4750;
+  const stackK = activePoint?.cycles ?? 0;
+  const errPct = activePoint?.err ?? 0;
+  const ptWeight = activePoint
+    ? (activePoint.weight ?? computeReadingWeight(errPct, { vMv: deltaVMv, k: activePoint.k, r: activePoint.r }))
+    : 1;
+  const isErrHigh = errPct >= 10 || ptWeight === 0;
+  const rhoVal = activePoint?.rho ?? 0;
+  const isRhoNeg = activePoint !== null && (rhoVal < 0 || (activePoint.k * (deltaVMv / Math.max(0.001, iMedMa || 1))) < 0);
+  const spMv = liveTelemetry?.spMv ?? activePoint?.sp ?? 0;
+  const isSpDrift = Math.abs(spDriftMvMin) >= 5.0;
+  const curN = activePoint?.p ? getQuadripoleN(activePoint.p) : 0;
+  const remainingShots = Math.max(0, totalPoints - currentIndex);
+  const etaMin = ((remainingShots * Math.max(300, avgShotMs)) / 60000).toFixed(1);
+
+  const handlePanMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (zoom <= 1 || !containerRef.current) return;
+    panRef.current = {
+      active: true,
+      startX: e.clientX,
+      startY: e.clientY,
+      scrollLeft: containerRef.current.scrollLeft,
+      scrollTop: containerRef.current.scrollTop,
+      moved: false,
+    };
+  };
+
+  const handlePanMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (!panRef.current.active || !containerRef.current) return;
+    const dx = e.clientX - panRef.current.startX;
+    const dy = e.clientY - panRef.current.startY;
+    if (Math.abs(dx) > 4 || Math.abs(dy) > 4) {
+      panRef.current.moved = true;
+    }
+    containerRef.current.scrollLeft = panRef.current.scrollLeft - dx;
+    containerRef.current.scrollTop = panRef.current.scrollTop - dy;
+  };
+
+  const handlePanMouseUp = () => {
+    panRef.current.active = false;
+  };
+
+  const xTickStep = lineLength <= 30 ? 5 : lineLength <= 80 ? (isNarrow ? 20 : 10) : isNarrow ? 50 : 25;
+
   return (
     <div
-      className={`flex-1 min-h-0 flex flex-col rounded-xl border transition-colors shadow-2xl overflow-hidden select-none ${
+      className={`flex-1 min-h-[150px] sm:min-h-[170px] flex flex-col rounded-xl border transition-colors shadow-2xl overflow-hidden select-none ${
         isSunlightMode ? 'bg-white border-black text-black' : 'bg-[#070b13] border-[#18273d] text-[#e2ecf8]'
       }`}
     >
-      {/* 1. Simplified Precision Toolbar: 3 Controls (Variable, Vista, Zoom) + 1 Popover (Ajustes) */}
+      {/* 1. Simplified Precision Toolbar: wraps cleanly so Zoom/Ajustes/Datos never clip off narrow viewports */}
       <div
-        className={`px-2 sm:px-3 py-1.5 flex items-center justify-between gap-2 border-b shrink-0 overflow-x-auto no-scrollbar flex-nowrap w-full relative z-20 ${
+        className={`px-1.5 sm:px-2.5 py-1 flex flex-wrap items-center justify-between gap-1 sm:gap-1.5 border-b shrink-0 w-full relative z-20 ${
           isSunlightMode ? 'border-black bg-slate-100 text-black' : 'border-[#152338] bg-[#09111c] text-white'
         }`}
       >
         {/* Control 1: Variable (ρ / IP / SP) */}
         <div
-          className={`flex rounded-lg p-1 border shrink-0 ${
+          className={`flex rounded-lg p-0.5 border shrink-0 ${
             isSunlightMode ? 'bg-slate-200 border-black' : 'bg-[#0d1624] border-[#1b2b41]'
           }`}
         >
@@ -405,7 +502,7 @@ export const Pseudosection: React.FC<PseudosectionProps> = ({
               setActiveVariable('rho');
               onToggleViewMode('rho');
             }}
-            className={`px-3 min-h-[48px] rounded-md text-sm font-bold transition-all cursor-pointer ${
+            className={`px-2 sm:px-2.5 min-h-[34px] sm:min-h-[40px] rounded-md text-xs sm:text-sm font-bold transition-all cursor-pointer ${
               activeVariable === 'rho'
                 ? isSunlightMode
                   ? 'bg-black text-white'
@@ -423,7 +520,7 @@ export const Pseudosection: React.FC<PseudosectionProps> = ({
               setActiveVariable('ip');
               onToggleViewMode('ip');
             }}
-            className={`px-3 min-h-[48px] rounded-md text-sm font-bold transition-all cursor-pointer ${
+            className={`px-2 sm:px-2.5 min-h-[34px] sm:min-h-[40px] rounded-md text-xs sm:text-sm font-bold transition-all cursor-pointer ${
               activeVariable === 'ip'
                 ? isSunlightMode
                   ? 'bg-black text-white'
@@ -438,7 +535,7 @@ export const Pseudosection: React.FC<PseudosectionProps> = ({
           <button
             type="button"
             onClick={() => setActiveVariable('sp')}
-            className={`px-3 min-h-[48px] rounded-md text-sm font-bold transition-all cursor-pointer ${
+            className={`px-2 sm:px-2.5 min-h-[34px] sm:min-h-[40px] rounded-md text-xs sm:text-sm font-bold transition-all cursor-pointer ${
               activeVariable === 'sp'
                 ? isSunlightMode
                   ? 'bg-black text-white'
@@ -454,14 +551,14 @@ export const Pseudosection: React.FC<PseudosectionProps> = ({
 
         {/* Control 2: Vista (Ptos / Malla / Heurístico) */}
         <div
-          className={`flex rounded-lg p-1 border shrink-0 ${
+          className={`flex rounded-lg p-0.5 border shrink-0 ${
             isSunlightMode ? 'bg-slate-200 border-black' : 'bg-[#0d1624] border-[#1b2b41]'
           }`}
         >
           <button
             type="button"
             onClick={() => setDisplayMode('points')}
-            className={`px-3 min-h-[48px] rounded-md text-sm font-bold transition-all cursor-pointer ${
+            className={`px-2 sm:px-2.5 min-h-[34px] sm:min-h-[40px] rounded-md text-xs sm:text-sm font-bold transition-all cursor-pointer ${
               displayMode === 'points'
                 ? isSunlightMode ? 'bg-black text-white' : 'bg-sky-600 text-white'
                 : isSunlightMode ? 'text-black hover:bg-white' : 'text-slate-200 hover:bg-slate-800'
@@ -472,7 +569,7 @@ export const Pseudosection: React.FC<PseudosectionProps> = ({
           <button
             type="button"
             onClick={() => setDisplayMode('mesh')}
-            className={`px-3 min-h-[48px] rounded-md text-sm font-bold transition-all cursor-pointer ${
+            className={`px-2 sm:px-2.5 min-h-[34px] sm:min-h-[40px] rounded-md text-xs sm:text-sm font-bold transition-all cursor-pointer ${
               displayMode === 'mesh'
                 ? isSunlightMode ? 'bg-black text-white' : 'bg-emerald-600 text-white'
                 : isSunlightMode ? 'text-black hover:bg-white' : 'text-slate-200 hover:bg-slate-800'
@@ -483,7 +580,7 @@ export const Pseudosection: React.FC<PseudosectionProps> = ({
           <button
             type="button"
             onClick={() => setDisplayMode('heuristic')}
-            className={`px-3 min-h-[48px] rounded-md text-sm font-bold transition-all cursor-pointer ${
+            className={`px-2 sm:px-2.5 min-h-[34px] sm:min-h-[40px] rounded-md text-xs sm:text-sm font-bold transition-all cursor-pointer ${
               displayMode === 'heuristic'
                 ? isSunlightMode ? 'bg-black text-white' : 'bg-purple-600 text-white'
                 : isSunlightMode ? 'text-black hover:bg-white' : 'text-slate-200 hover:bg-slate-800'
@@ -493,27 +590,36 @@ export const Pseudosection: React.FC<PseudosectionProps> = ({
           </button>
         </div>
 
-        {/* Control 3: Zoom + 1 Popover (Ajustes) */}
-        <div className="flex items-center gap-2 shrink-0">
+        {/* Control 3: Zoom (100%..240% pan/scroll) + Ajustes + Mobile Datos */}
+        <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
           <div
-            className={`flex items-center gap-1 border rounded-lg p-1 font-mono ${
+            className={`flex items-center gap-0.5 border rounded-lg p-0.5 font-mono ${
               isSunlightMode ? 'bg-white border-black text-black' : 'bg-[#0d1624] border-[#1b2b41] text-white'
             }`}
           >
             <button
               type="button"
-              onClick={() => setZoom((z) => Math.max(0.8, Number((z - 0.2).toFixed(1))))}
+              onClick={() => setZoom((z) => Math.max(1.0, Number((z - 0.2).toFixed(1))))}
               aria-label="Alejar"
-              className="min-w-[44px] min-h-[48px] px-2 font-black text-base rounded hover:bg-slate-200/40 cursor-pointer"
+              disabled={zoom <= 1}
+              className="min-w-[32px] sm:min-w-[36px] min-h-[32px] sm:min-h-[38px] px-1 font-black text-sm sm:text-base rounded hover:bg-slate-200/40 cursor-pointer disabled:opacity-40"
             >
               −
             </button>
-            <span className="text-sm font-bold min-w-[46px] text-center">{Math.round(zoom * 100)}%</span>
             <button
               type="button"
-              onClick={() => setZoom((z) => Math.min(2.0, Number((z + 0.2).toFixed(1))))}
+              onClick={() => setZoom(1)}
+              title="Restablecer zoom a 100%"
+              className="text-xs font-bold min-w-[40px] min-h-[32px] sm:min-h-[38px] text-center rounded hover:bg-slate-200/30 cursor-pointer"
+            >
+              {Math.round(zoom * 100)}%
+            </button>
+            <button
+              type="button"
+              onClick={() => setZoom((z) => Math.min(2.4, Number((z + 0.2).toFixed(1))))}
               aria-label="Acercar"
-              className="min-w-[44px] min-h-[48px] px-2 font-black text-base rounded hover:bg-slate-200/40 cursor-pointer"
+              disabled={zoom >= 2.4}
+              className="min-w-[32px] sm:min-w-[36px] min-h-[32px] sm:min-h-[38px] px-1 font-black text-sm sm:text-base rounded hover:bg-slate-200/40 cursor-pointer disabled:opacity-40"
             >
               +
             </button>
@@ -522,14 +628,28 @@ export const Pseudosection: React.FC<PseudosectionProps> = ({
           <button
             type="button"
             onClick={() => setShowSettingsPopover(!showSettingsPopover)}
-            className={`min-h-[48px] px-3.5 rounded-lg border text-sm font-bold flex items-center gap-1.5 cursor-pointer transition-colors ${
+            className={`min-h-[34px] sm:min-h-[40px] px-2 sm:px-3 rounded-lg border text-xs sm:text-sm font-bold flex items-center gap-1 cursor-pointer transition-colors whitespace-nowrap ${
               showSettingsPopover
                 ? isSunlightMode ? 'bg-black text-white border-black' : 'bg-cyan-600 text-white border-cyan-400'
                 : isSunlightMode ? 'bg-white text-black border-black hover:bg-slate-200' : 'bg-[#0d1624] text-white border-[#1b2b41] hover:bg-slate-800'
             }`}
           >
-            <SlidersHorizontal className="w-4 h-4 shrink-0" />
+            <SlidersHorizontal className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
             <span>Ajustes</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setShowMobileLiveDrawer(true)}
+            className={`md:hidden min-h-[34px] px-2 rounded-lg border text-xs font-mono font-black whitespace-nowrap cursor-pointer ${
+              isOffline || isEstop || !sdOk
+                ? 'bg-rose-600 text-white border-black'
+                : isSunlightMode
+                ? 'bg-amber-300 text-black border-black'
+                : 'bg-[#0e1a2b] text-cyan-200 border-cyan-500/60'
+            }`}
+          >
+            {activePoint ? `ρa ${rhoVal.toFixed(0)}` : 'Datos'}
           </button>
         </div>
       </div>
@@ -537,7 +657,7 @@ export const Pseudosection: React.FC<PseudosectionProps> = ({
       {/* Single Popover: Filter 'a', Scale Lock, Palette, Intervals, Range, & Heuristic Note */}
       {showSettingsPopover && (
         <div
-          className={`px-4 py-3 border-b text-sm font-mono flex flex-col gap-3 shrink-0 z-20 ${
+          className={`px-3 py-2.5 border-b text-xs sm:text-sm font-mono flex flex-col gap-2.5 shrink-0 z-20 max-h-[42dvh] overflow-y-auto ${
             isSunlightMode ? 'bg-slate-100 border-black text-black' : 'bg-[#0c1424] border-[#1b2e49] text-slate-100'
           }`}
         >
@@ -724,23 +844,34 @@ export const Pseudosection: React.FC<PseudosectionProps> = ({
 
       {/* 4. Main Tomogram Graph Stage & Docked Inspection Panel */}
       <div className="flex-1 min-h-0 flex flex-row overflow-hidden relative">
-        {/* Left: SVG Canvas Stage */}
-        <div ref={containerRef} className="flex-1 min-h-0 relative h-full overflow-hidden bg-carbon-texture">
+        {/* Left: SVG Canvas Stage (absolute inset-0 guarantees exact fit in any flex layout) */}
+        <div className="flex-1 min-w-0 min-h-0 relative overflow-hidden bg-carbon-texture">
           {/* Vertical Exaggeration (VE) Badge */}
           <div className="absolute bottom-1.5 left-2 z-10 pointer-events-none px-1.5 py-0.5 rounded text-[8px] font-mono bg-black/75 backdrop-blur-sm border border-slate-700/60 text-slate-300 shadow-md">
             VE: ~{verticalExaggeration}× (Exag. Vert.)
           </div>
 
-          {/* SVG Container with zoom transform */}
           <div
-            style={{ transform: `scale(${zoom})`, transformOrigin: 'top left', width: '100%', height: '100%' }}
-            className="transition-transform duration-100"
+            ref={containerRef}
+            onMouseDown={handlePanMouseDown}
+            onMouseMove={handlePanMouseMove}
+            onMouseUp={handlePanMouseUp}
+            onMouseLeave={handlePanMouseUp}
+            className={`absolute inset-0 ${zoom > 1 ? 'overflow-auto cursor-grab active:cursor-grabbing' : 'overflow-hidden'}`}
           >
-            <svg
-              viewBox={`0 0 ${dimensions.width} ${dimensions.height}`}
-              className="w-full h-full cursor-crosshair"
-              onMouseLeave={() => setHoveredPoint(null)}
+            <div
+              style={{
+                width: zoom === 1 ? '100%' : `${Math.round(dimensions.width * zoom)}px`,
+                height: zoom === 1 ? '100%' : `${Math.round(dimensions.height * zoom)}px`,
+              }}
+              className={zoom === 1 ? 'w-full h-full' : ''}
             >
+              <svg
+                viewBox={`0 0 ${dimensions.width} ${dimensions.height}`}
+                preserveAspectRatio="xMidYMid meet"
+                className="w-full h-full block cursor-crosshair"
+                onMouseLeave={() => setHoveredPoint(null)}
+              >
               <defs>
                 {/* Inverted trapezoid theoretical depth coverage mask */}
                 <clipPath id="coverageClip">
@@ -791,6 +922,7 @@ export const Pseudosection: React.FC<PseudosectionProps> = ({
               {dynamicZTicks.map((zVal) => {
                 if (zVal > maxZ + 2) return null;
                 const y = scaleY(zVal);
+                const showLabel = y - padTop >= 11 && y <= dimensions.height - padBottom + 2;
                 return (
                   <g key={`z-${zVal}`}>
                     <line
@@ -802,17 +934,19 @@ export const Pseudosection: React.FC<PseudosectionProps> = ({
                       strokeDasharray="3 3"
                       strokeWidth="1"
                     />
-                    <text
-                      x={padLeft - 6}
-                      y={y + 3}
-                      textAnchor="end"
-                      fill={isSunlightMode ? '#000000' : '#718ba8'}
-                      fontSize="8.5"
-                      fontFamily="monospace"
-                      fontWeight="600"
-                    >
-                      -{zVal}m
-                    </text>
+                    {showLabel && (
+                      <text
+                        x={padLeft - 5}
+                        y={y + 3}
+                        textAnchor="end"
+                        fill={isSunlightMode ? '#000000' : '#718ba8'}
+                        fontSize="8.5"
+                        fontFamily="monospace"
+                        fontWeight="600"
+                      >
+                        -{zVal}m
+                      </text>
+                    )}
                   </g>
                 );
               })}
@@ -821,6 +955,7 @@ export const Pseudosection: React.FC<PseudosectionProps> = ({
               {edwardsLevels.map((lvl, idx) => {
                 if (lvl.z > maxZ) return null;
                 const y = scaleY(lvl.z);
+                if (y - padTop < 8 || y > dimensions.height - padBottom - 2) return null;
                 return (
                   <g key={`edw-${idx}`}>
                     <line
@@ -832,22 +967,22 @@ export const Pseudosection: React.FC<PseudosectionProps> = ({
                       strokeWidth="1"
                     />
                     <text
-                      x={dimensions.width - padRight + 6}
+                      x={dimensions.width - padRight + 5}
                       y={y + 2.5}
                       fill="#718ba8"
                       fontSize="7"
                       fontFamily="monospace"
                       fontWeight="500"
                     >
-                      {lvl.label}
+                      {isNarrow ? `n=${lvl.n}` : lvl.label}
                     </text>
                   </g>
                 );
               })}
 
               {/* Distance Gridlines (X) */}
-              {Array.from({ length: Math.floor(lineLength / (dimensions.width < 500 ? 50 : 25)) + 1 }).map((_, i) => {
-                const xVal = i * (dimensions.width < 500 ? 50 : 25);
+              {Array.from({ length: Math.floor(lineLength / xTickStep) + 1 }).map((_, i) => {
+                const xVal = i * xTickStep;
                 const x = scaleX(xVal);
                 return (
                   <g key={`x-${xVal}`}>
@@ -862,7 +997,7 @@ export const Pseudosection: React.FC<PseudosectionProps> = ({
                     />
                     <text
                       x={x}
-                      y={dimensions.height - padBottom + 12}
+                      y={dimensions.height - padBottom + 13}
                       textAnchor="middle"
                       fill={isSunlightMode ? '#000000' : '#718ba8'}
                       fontSize="8.5"
@@ -1022,7 +1157,10 @@ export const Pseudosection: React.FC<PseudosectionProps> = ({
                   return (
                     <g
                       key={pt.id}
-                      onClick={() => onSelectPoint(isSelected ? null : pt)}
+                      onClick={() => {
+                        if (panRef.current.moved) return;
+                        onSelectPoint(isSelected ? null : pt);
+                      }}
                       onMouseEnter={() => setHoveredPoint(pt)}
                       className="cursor-pointer"
                     >
@@ -1084,62 +1222,13 @@ export const Pseudosection: React.FC<PseudosectionProps> = ({
                     </g>
                   );
                 })}
-            </svg>
+              </svg>
+            </div>
           </div>
         </div>
 
         {/* Right: Persistent §3.2 Live Telemetry Panel + Point Inspection */}
         {(() => {
-          const latestPoint = lastBatch[lastBatch.length - 1] ?? points[points.length - 1] ?? null;
-          const activePoint = activeInspection ?? latestPoint;
-          const isOffline = !liveTelemetry?.connected || liveTelemetry?.state === 'OFFLINE_BUFFERING';
-          const isEstop = Boolean(liveTelemetry?.estop);
-          const isArmed = Boolean(liveTelemetry?.armed);
-          const sdOk = liveTelemetry?.sdOk !== false;
-          const sdFreeMb = liveTelemetry?.sdFreeMb;
-          const isSdLow = typeof sdFreeMb === 'number' && sdFreeMb < 50;
-          const tempC = liveTelemetry?.temperatureC;
-          const isTempHigh = typeof tempC === 'number' && tempC >= 60;
-          const vbatV = (liveTelemetry?.vbatMv ?? 12460) / 1000;
-          const isVbatLow = vbatV < vbatMinV;
-          const vbusV = liveTelemetry?.vbusV ?? 0;
-          const tapVal = liveTelemetry?.tap ?? 1;
-          const complianceMarginPct = vbusV > 0 ? Math.max(0, Math.round(((420 - vbusV) / 420) * 100)) : 100;
-          const isComplianceLow = vbusV > 0 && complianceMarginPct < 20;
-          const iMedMa = activePoint?.i ?? 0;
-          const iRelErr = iSetMa > 0 && iMedMa > 0 ? Math.abs(iMedMa - iSetMa) / iSetMa : 0;
-          const iErrPct = Number((iRelErr * 100).toFixed(1));
-          const isCurrAlert = iMedMa > 0 && (iSetMa >= 20 ? iRelErr > 0.01 : iRelErr > 0.05);
-          const effectiveVbus = vbusV > 0 ? Math.min(420, vbusV) : 420;
-          const rContactLimitKohm = (0.8 * effectiveVbus) / Math.max(1, iSetMa);
-          const qP = activePoint?.p ?? [null, null, null, null];
-          const rC1 = typeof qP[0] === 'number' && qP[0] > 0 ? contactValuesKohm[qP[0] - 1] : undefined;
-          const rC2 = typeof qP[1] === 'number' && qP[1] > 0 ? contactValuesKohm[qP[1] - 1] : undefined;
-          const rP1 = typeof qP[2] === 'number' && qP[2] > 0 ? contactValuesKohm[qP[2] - 1] : undefined;
-          const rP2 = typeof qP[3] === 'number' && qP[3] > 0 ? contactValuesKohm[qP[3] - 1] : undefined;
-          const rLoopC1C2 =
-            typeof rC1 === 'number' || typeof rC2 === 'number'
-              ? Number(((rC1 ?? 0) + (rC2 ?? 0)).toFixed(2))
-              : undefined;
-          const isContactHigh =
-            (typeof rLoopC1C2 === 'number' && rLoopC1C2 > rContactLimitKohm) ||
-            [rC1, rC2, rP1, rP2].some((v) => typeof v === 'number' && v > rContactLimitKohm / 2);
-          const deltaVMv = activePoint?.v ?? 0;
-          const isDeltaVLow = activePoint !== null && Math.abs(deltaVMv) < 0.1;
-          const isDeltaVClip = Math.abs(deltaVMv) > 4750;
-          const stackK = activePoint?.cycles ?? 0;
-          const errPct = activePoint?.err ?? 0;
-          const ptWeight = activePoint
-            ? (activePoint.weight ?? computeReadingWeight(errPct, { vMv: deltaVMv, k: activePoint.k, r: activePoint.r }))
-            : 1;
-          const isErrHigh = errPct >= 10 || ptWeight === 0;
-          const rhoVal = activePoint?.rho ?? 0;
-          const isRhoNeg = activePoint !== null && (rhoVal < 0 || (activePoint.k * (deltaVMv / Math.max(0.001, iMedMa || 1))) < 0);
-          const spMv = liveTelemetry?.spMv ?? activePoint?.sp ?? 0;
-          const isSpDrift = Math.abs(spDriftMvMin) >= 5.0;
-          const curN = activePoint?.p ? getQuadripoleN(activePoint.p) : 0;
-          const remainingShots = Math.max(0, totalPoints - currentIndex);
-          const etaMin = ((remainingShots * Math.max(300, avgShotMs)) / 60000).toFixed(1);
 
           const livePanelContent = (
             <div className="space-y-2 text-sm font-mono">
@@ -1327,7 +1416,7 @@ export const Pseudosection: React.FC<PseudosectionProps> = ({
             <>
               {/* Desktop / Tablet Persistent Right Panel (>= 768px) */}
               <aside
-                className={`hidden md:flex w-[320px] lg:w-[350px] shrink-0 border-l p-3 flex-col justify-between overflow-y-auto no-scrollbar z-20 ${
+                className={`hidden md:flex w-[270px] lg:w-[320px] shrink-0 border-l p-2.5 lg:p-3 flex-col justify-between overflow-y-auto no-scrollbar z-20 ${
                   isSunlightMode ? 'bg-slate-50 border-black text-black' : 'bg-[#080e18] border-[#18273d] text-slate-100'
                 }`}
               >
@@ -1336,7 +1425,7 @@ export const Pseudosection: React.FC<PseudosectionProps> = ({
                     <button
                       type="button"
                       onClick={() => setPanelTab('live')}
-                      className={`flex-1 min-h-[48px] rounded-lg border text-sm font-bold cursor-pointer ${
+                      className={`flex-1 min-h-[44px] rounded-lg border text-sm font-bold cursor-pointer ${
                         panelTab === 'live' || !activeInspection
                           ? isSunlightMode ? 'bg-black text-white border-black' : 'bg-cyan-600 text-white border-cyan-400'
                           : isSunlightMode ? 'bg-white text-black border-black' : 'bg-[#0c1524] text-slate-300 border-slate-700'
@@ -1348,7 +1437,7 @@ export const Pseudosection: React.FC<PseudosectionProps> = ({
                       <button
                         type="button"
                         onClick={() => setPanelTab('point')}
-                        className={`flex-1 min-h-[48px] rounded-lg border text-sm font-bold cursor-pointer ${
+                        className={`flex-1 min-h-[44px] rounded-lg border text-sm font-bold cursor-pointer ${
                           panelTab === 'point'
                             ? isSunlightMode ? 'bg-black text-white border-black' : 'bg-cyan-600 text-white border-cyan-400'
                             : isSunlightMode ? 'bg-white text-black border-black' : 'bg-[#0c1524] text-slate-300 border-slate-700'
@@ -1362,21 +1451,6 @@ export const Pseudosection: React.FC<PseudosectionProps> = ({
                   {panelTab === 'point' && activeInspection ? pointInspectContent : livePanelContent}
                 </div>
               </aside>
-
-              {/* Mobile Live Telemetry Toggle Pill (< 768px) */}
-              <button
-                type="button"
-                onClick={() => setShowMobileLiveDrawer(true)}
-                className={`md:hidden fixed right-3 bottom-24 z-30 min-h-[48px] px-3 rounded-xl border text-sm font-mono font-black shadow-lg cursor-pointer ${
-                  isOffline || isEstop || !sdOk
-                    ? 'bg-rose-600 text-white border-black'
-                    : isSunlightMode
-                    ? 'bg-amber-300 text-black border-black'
-                    : 'bg-[#0e1a2b] text-white border-cyan-400'
-                }`}
-              >
-                {activePoint ? `ρa ${rhoVal.toFixed(0)} Ω·m` : 'Datos Vivos'}
-              </button>
 
               {/* Mobile Drawer (< 768px) for Live Telemetry or Point Inspection */}
               {(showMobileLiveDrawer || activeInspection) && (
@@ -1409,13 +1483,13 @@ export const Pseudosection: React.FC<PseudosectionProps> = ({
         })()}
       </div>
 
-      {/* 5. Precision Geophysical Colorbar & Calibration Strip (Single-line mobile-fitted) */}
+      {/* 5. Precision Geophysical Colorbar & Calibration Strip */}
       <div
-        className={`px-2 py-1 sm:px-3 sm:py-1.5 border-t flex items-center justify-between text-[8px] sm:text-[9px] font-mono shrink-0 gap-1.5 overflow-x-auto no-scrollbar ${
+        className={`px-2 py-1 sm:px-3 sm:py-1 border-t flex flex-wrap items-center justify-between text-[8px] sm:text-[9px] font-mono shrink-0 gap-1.5 ${
           isSunlightMode ? 'bg-slate-200 border-black text-black' : 'bg-[#070b13] border-[#131f31] text-[#93a7c2]'
         }`}
       >
-        <div className="flex items-center gap-1.5 shrink-0">
+        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
           <span className={`font-bold tracking-tight whitespace-nowrap normal-case ${isSunlightMode ? 'text-black' : 'text-slate-300'}`}>
             {activeVariable === 'rho'
               ? displayMode === 'heuristic' ? 'ρ heurístico (Ω·m):' : 'ρa (Ω·m):'
@@ -1435,7 +1509,7 @@ export const Pseudosection: React.FC<PseudosectionProps> = ({
                   <div
                     key={i}
                     style={{ backgroundColor: getColor(midVal) }}
-                    className="w-3 xs:w-4 sm:w-6 h-full flex items-center justify-center border-r border-black/30 last:border-r-0"
+                    className="w-2.5 xs:w-3.5 sm:w-5 h-full flex items-center justify-center border-r border-black/30 last:border-r-0"
                     title={`Intervalo: ${tick} a ${nextTick}`}
                   />
                 );

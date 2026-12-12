@@ -43,7 +43,7 @@ export const IPDecayCurveView: React.FC<IPDecayCurveViewProps> = ({
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-black/75 backdrop-blur-sm">
       <div
-        className={`w-full max-w-xl rounded-2xl border p-4 sm:p-5 shadow-2xl transition-colors font-mono ${
+        className={`w-full max-w-xl max-h-[90dvh] overflow-y-auto rounded-2xl border p-4 sm:p-5 shadow-2xl transition-colors font-mono ${
           isSunlightMode ? 'bg-white border-black text-black' : 'bg-[#0d1422] border-[#223654] text-white'
         }`}
       >

@@ -175,6 +175,8 @@ interface InstrumentState {
   spMv?: number;
   host?: string;
   lastCalibration?: CalibrationResult;
+  stormAlert?: boolean;
+  contactTimestamp?: number | null;
 }
 
 const driver = createDeviceDriver();
@@ -211,6 +213,8 @@ const instrument: InstrumentState = {
   sdFreeMb: driver.isSimulator ? 982.4 : undefined,
   spMv: 0,
   host: driver.isSimulator ? '127.0.0.1 (SimDriver)' : `${process.env.ERT_ESP32_HOST || 'ert-controller.local'}:81`,
+  stormAlert: false,
+  contactTimestamp: null,
 };
 
 let surveyConfig: SequenceConfig & { jobName: string } = {
@@ -600,6 +604,7 @@ function buildContactSummary(
     badLoops,
     maxCurrentEstimMa,
     values: cr,
+    timestamp: instrument.contactTimestamp ?? null,
   };
 }
 
@@ -793,6 +798,7 @@ driver.on('status', (raw) => {
 
   if (Array.isArray(st.contact_kohm_list) && st.contact_kohm_list.length > 0) {
     instrument.contactResistance = [...st.contact_kohm_list];
+    instrument.contactTimestamp = Date.now();
     const summary = buildContactSummary(
       instrument.contactResistance,
       instrument.vbusV || 420,
@@ -823,6 +829,7 @@ driver.on('status', (raw) => {
     firmware: instrument.firmware,
     host: instrument.host,
     lastCalibration: instrument.lastCalibration,
+    stormAlert: Boolean(instrument.stormAlert),
   });
 });
 
@@ -905,7 +912,7 @@ app.get('/api/auth/session', (req: Request, res: Response) => {
     return res.json({ status: 'ok', authenticated: true, tokenRequired: false });
   }
   const fetchSite = (req.get('sec-fetch-site') || '').toLowerCase();
-  if (fetchSite === 'cross-site') {
+  if (fetchSite === 'cross-site' && !process.env.K_SERVICE) {
     return res.json({ status: 'ok', authenticated: false, tokenRequired: true });
   }
   return res.json({
@@ -1032,6 +1039,9 @@ app.post('/api/instrument/contact-test', async (_req: Request, res: Response) =>
       driver.setConfiguredCurrentMa(surveyConfig.maxCurrent || 200);
     }
     await driver.electrodeTest();
+    if (instrument.contactResistance.length > 0) {
+      instrument.contactTimestamp = Date.now();
+    }
     const summary = buildContactSummary(
       instrument.contactResistance,
       instrument.vbusV || 420,
@@ -1060,6 +1070,7 @@ app.post('/api/instrument/contact-test/retest', (req: Request, res: Response) =>
 
   driver.setConfiguredCurrentMa(surveyConfig.maxCurrent || 200);
   const cr = driver.retestElectrodes(targetElectrodes);
+  instrument.contactTimestamp = Date.now();
   const summary = buildContactSummary(
     cr,
     instrument.vbusV || 420,
@@ -1079,6 +1090,7 @@ app.post('/api/instrument/contact-test/fix-critical', (_req: Request, res: Respo
   }
 
   const { values, fixed } = driver.fixCriticalElectrodes(surveyConfig.maxCurrent || 200);
+  instrument.contactTimestamp = Date.now();
   const summary = buildContactSummary(
     values,
     instrument.vbusV || 420,
@@ -1280,23 +1292,42 @@ app.post('/api/instrument/emergency-stop', async (_req: Request, res: Response) 
   });
 });
 
-app.post('/api/instrument/storm-alert', async (_req: Request, res: Response) => {
-  surveySession.isRunning = false;
-  surveySession.activeElectrodes = { tx: [], rx: [] };
-  await driver.emergencyStop?.();
-  instrument.state = 'IDLE';
-  instrument.armed = false;
-  instrument.vbusV = 0;
+app.post('/api/instrument/storm-alert', async (req: Request, res: Response) => {
+  const active = req.body?.active !== false;
+  if (active) {
+    surveySession.isRunning = false;
+    surveySession.activeElectrodes = { tx: [], rx: [] };
+    await driver.emergencyStop?.();
+    instrument.state = 'IDLE';
+    instrument.armed = false;
+    instrument.vbusV = 0;
+    instrument.stormAlert = true;
 
+    broadcastSSE('storm_alert', {
+      active: true,
+      timestamp: new Date().toISOString(),
+      message: 'ALERTA DE TORMENTA ELÉCTRICA: Transmisor desconectado por seguridad atmosférica.',
+    });
+
+    return res.json({
+      status: 'ok',
+      active: true,
+      action: 'storm_safety_disconnect',
+      message: 'Línea desconectada y puesta a tierra segura contra rayos y transitorios atmosféricos.',
+    });
+  }
+
+  instrument.stormAlert = false;
   broadcastSSE('storm_alert', {
+    active: false,
     timestamp: new Date().toISOString(),
-    message: 'ALERTA DE TORMENTA ELÉCTRICA: Transmisor desconectado por seguridad atmosférica.',
+    message: 'Alerta de tormenta desactivada por operador.',
   });
-
-  res.json({
+  return res.json({
     status: 'ok',
-    action: 'storm_safety_disconnect',
-    message: 'Línea desconectada y puesta a tierra segura contra rayos y transitorios atmosféricos.',
+    active: false,
+    action: 'storm_cleared',
+    message: 'Alerta de tormenta desactivada.',
   });
 });
 
@@ -1314,11 +1345,16 @@ app.get('/api/instrument/preflight-check', (req: Request, res: Response) => {
   const signalEst = estimateMinDeltaVMv(surveyConfig, 50);
 
   const linkPass = Boolean(instrument.connected) && instrument.state !== 'OFFLINE_BUFFERING';
-  const estopPass = instrument.estop !== true;
+  const estopPass = instrument.estop !== true && instrument.stormAlert !== true;
   const localConfirmNeeded = iSetMa > HW.I_LOCAL_CONFIRM_MA;
   const armedPass = instrument.armed === true && (!localConfirmNeeded || instrument.localConfirmed === true);
+  const qcMatchesElectrodes = cr.length === (surveyConfig.electrodes || 48);
+  const qcAgeMs = instrument.contactTimestamp ? Date.now() - instrument.contactTimestamp : 0;
+  const qcExpired = Boolean(instrument.contactTimestamp) && qcAgeMs > 60 * 60 * 1000;
   const contactPass =
     Boolean(contactSummary) &&
+    qcMatchesElectrodes &&
+    !qcExpired &&
     (contactSummary?.badLoops.length ?? 1) === 0 &&
     (contactSummary?.badElectrodes.length ?? 1) === 0;
   const batteryPass = vbatV >= vbatMinV && instrument.batteryPct >= 20;
@@ -1333,6 +1369,8 @@ app.get('/api/instrument/preflight-check', (req: Request, res: Response) => {
   let blockReason = '';
   if (!linkPass) {
     blockReason = 'Sin enlace estable con el controlador ERT (verifique conexión Wi-Fi :81).';
+  } else if (instrument.stormAlert === true) {
+    blockReason = 'Alerta de tormenta eléctrica activa; desactívela cuando sea seguro operar.';
   } else if (!estopPass) {
     blockReason = 'E_ESTOP: Pulsador físico de emergencia activo. Libere E-STOP antes de continuar.';
   } else if (!armedPass) {
@@ -1344,6 +1382,10 @@ app.get('/api/instrument/preflight-check', (req: Request, res: Response) => {
     blockReason =
       cr.length === 0
         ? 'Prueba de contacto no realizada. Ejecute QC de Picas antes de inyectar.'
+        : !qcMatchesElectrodes
+        ? `Prueba de contacto de ${cr.length} picas no coincide con el tendido actual (${surveyConfig.electrodes} picas). Re-ejecute ELECTRODE_TEST.`
+        : qcExpired
+        ? 'Prueba de contacto caducada (> 60 min). Re-ejecute ELECTRODE_TEST antes de inyectar.'
         : `Lazo C1–C2 excede 0.8·R_max (${contactSummary?.acceptableKohm} kΩ para ${iSetMa} mA @ ${contactSummary?.effectiveVbusV} V).`;
   } else if (!batteryPass) {
     blockReason = `Batería insuficiente (${vbatV} V / ${Math.round(instrument.batteryPct)}%; mínimo ${vbatMinV} V).`;
@@ -1414,20 +1456,34 @@ app.get('/api/instrument/preflight-check', (req: Request, res: Response) => {
 });
 
 app.post('/api/survey/config', async (req: Request, res: Response) => {
+  if (surveySession.isRunning) {
+    return res.status(409).json({
+      error_code: 'E_SURVEY_RUNNING',
+      error: 'No se puede modificar el tendido mientras hay una adquisición activa. Detenga o pause la línea primero.',
+    });
+  }
+
   const incoming = (req.body || {}) as Record<string, unknown>;
+  const prevCfg = surveyConfig;
   const { config: nextCfg, error } = normalizeSurveyConfigPatch(incoming, surveyConfig);
   if (error) {
     return res.status(400).json({ error });
   }
 
+  const geometryChanged =
+    nextCfg.electrodes !== prevCfg.electrodes ||
+    nextCfg.spacing !== prevCfg.spacing ||
+    (nextCfg.x0OffsetM ?? 0) !== (prevCfg.x0OffsetM ?? 0);
+
   surveyConfig = nextCfg;
   if (driver instanceof SimDriver) {
+    driver.setElectrodesCount(surveyConfig.electrodes || 48);
     driver.setConfiguredCurrentMa(surveyConfig.maxCurrent || 200);
   }
-  if (surveySession.isRunning) {
-    surveySession.isRunning = false;
-    await driver.stop();
-    instrument.state = 'PAUSED';
+  if (geometryChanged) {
+    instrument.contactResistance = [];
+    instrument.contactTimestamp = null;
+    skippedElectrodes = [];
   }
   surveySession.sid = 0;
   surveySession.points = [];
@@ -1439,9 +1495,16 @@ app.post('/api/survey/config', async (req: Request, res: Response) => {
     instrument.state = 'IDLE';
   }
 
+  broadcastSSE('sequence_updated', {
+    config: surveyConfig,
+    qcInvalidated: geometryChanged,
+    timestamp: new Date().toISOString(),
+  });
+
   res.json({
     status: 'ok',
     config: surveyConfig,
+    qcInvalidated: geometryChanged,
     capabilities: getHardwareCapabilities(),
     driverCapabilities: driver.capabilities,
   });
@@ -1590,6 +1653,12 @@ app.post('/api/survey/start', async (_req: Request, res: Response) => {
   }
   if (instrument.sdOk === false) {
     return res.status(400).json({ error_code: 'E_SD', error: 'E_SD: microSD no disponible; inicio bloqueado por seguridad.' });
+  }
+  if (instrument.stormAlert === true) {
+    return res.status(400).json({
+      error_code: 'E_STORM_ALERT',
+      error: 'Alerta de tormenta eléctrica activa; desactívela antes de iniciar la inyección.',
+    });
   }
   if (instrument.estop === true) {
     return res.status(400).json({
@@ -1748,6 +1817,9 @@ app.post('/api/survey/step', async (_req: Request, res: Response) => {
   if (!requireCapability('step', res, 'Disparo paso a paso disponible solo en SimDriver.')) return;
   if (!(driver instanceof SimDriver)) {
     return res.status(501).json({ error_code: 'E_UNSUPPORTED', error: 'Disparo paso a paso disponible solo en SimDriver.' });
+  }
+  if (instrument.stormAlert === true) {
+    return res.status(400).json({ error_code: 'E_STORM_ALERT', error: 'Alerta de tormenta eléctrica activa.' });
   }
   if (instrument.estop === true) {
     return res.status(400).json({ error_code: 'E_ESTOP', error: 'E_ESTOP activo.' });

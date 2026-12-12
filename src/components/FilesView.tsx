@@ -637,7 +637,7 @@ export const FilesView: React.FC<FilesViewProps> = ({ isSunlightMode, x0OffsetM 
       {confirmSimZ2dFile && (
         <div className="fixed inset-0 bg-black/80 z-50 flex items-center justify-center p-4 backdrop-blur-xs">
           <div
-            className={`w-full max-w-md rounded-2xl border p-5 shadow-2xl ${
+            className={`w-full max-w-md max-h-[92dvh] overflow-y-auto rounded-2xl border p-5 shadow-2xl ${
               isSunlightMode ? 'bg-white border-black text-black' : 'bg-[#141008] border-amber-500/60 text-white'
             }`}
           >
@@ -680,7 +680,7 @@ export const FilesView: React.FC<FilesViewProps> = ({ isSunlightMode, x0OffsetM 
       {renamingFile && (
         <div className="fixed inset-0 bg-black/80 z-50 flex items-center justify-center p-4 backdrop-blur-xs">
           <div
-            className={`w-full max-w-md rounded-2xl border p-5 shadow-2xl ${
+            className={`w-full max-w-md max-h-[92dvh] overflow-y-auto rounded-2xl border p-5 shadow-2xl ${
               isSunlightMode ? 'bg-white border-black text-black' : 'bg-[#0a121e] border-[#1e3350] text-white'
             }`}
           >
@@ -724,7 +724,7 @@ export const FilesView: React.FC<FilesViewProps> = ({ isSunlightMode, x0OffsetM 
       {deletingFile && (
         <div className="fixed inset-0 bg-black/80 z-50 flex items-center justify-center p-4 backdrop-blur-xs">
           <div
-            className={`w-full max-w-md rounded-2xl border p-5 shadow-2xl ${
+            className={`w-full max-w-md max-h-[92dvh] overflow-y-auto rounded-2xl border p-5 shadow-2xl ${
               isSunlightMode ? 'bg-white border-black text-black' : 'bg-[#140e16] border-rose-500/60 text-white'
             }`}
           >

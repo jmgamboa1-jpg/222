@@ -43,7 +43,7 @@ export const RollAlongModal: React.FC<RollAlongModalProps> = ({
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-black/70 backdrop-blur-sm">
       <div
-        className={`w-full max-w-xl rounded-2xl border p-5 sm:p-6 shadow-2xl transition-colors ${
+        className={`w-full max-w-xl max-h-[90dvh] overflow-y-auto rounded-2xl border p-5 sm:p-6 shadow-2xl transition-colors ${
           isSunlightMode ? 'bg-white border-black text-black' : 'bg-[#0d1422] border-[#223654] text-white'
         }`}
       >

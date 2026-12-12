@@ -401,7 +401,7 @@ export const SurveyConfigView: React.FC<SurveyConfigViewProps> = ({
   const handleReadback = async () => {
     setIsReadingBack(true);
     try {
-      const res = await fetch('/api/instrument/readback');
+      const res = await apiFetch('/api/instrument/readback');
       const data = await res.json();
       if (data.status === 'ok') {
         setReadbackData(data);
@@ -1483,22 +1483,25 @@ export const SurveyConfigView: React.FC<SurveyConfigViewProps> = ({
                   {/* Visual pseudosection points projection */}
                   <svg className="w-full h-full" viewBox={`0 0 ${previewSummary.lineLengthM} ${previewSummary.maxPseudoDepthM + 4}`}>
                     {/* Depth reference lines */}
-                    {[5, 10, 20, 30].map((d) => (
-                      <g key={d}>
-                        <line
-                          x1="0"
-                          y1={d}
-                          x2={previewSummary.lineLengthM}
-                          y2={d}
-                          stroke="#1e324d"
-                          strokeDasharray="4 4"
-                          strokeWidth="0.5"
-                        />
-                        <text x="4" y={d - 1} fill="#547196" fontSize="3" fontFamily="monospace">
-                          -{d} m
-                        </text>
-                      </g>
-                    ))}
+                    {[5, 10, 20, 30].map((d) => {
+                      if (d > previewSummary.maxPseudoDepthM + 2) return null;
+                      return (
+                        <g key={d}>
+                          <line
+                            x1="0"
+                            y1={d}
+                            x2={previewSummary.lineLengthM}
+                            y2={d}
+                            stroke="#1e324d"
+                            strokeDasharray="4 4"
+                            strokeWidth="0.5"
+                          />
+                          <text x="4" y={d - 1} fill="#547196" fontSize="3" fontFamily="monospace">
+                            -{d} m
+                          </text>
+                        </g>
+                      );
+                    })}
 
                     {/* DOI Mask boundary line */}
                     <line
@@ -1511,8 +1514,9 @@ export const SurveyConfigView: React.FC<SurveyConfigViewProps> = ({
                       strokeWidth="0.75"
                     />
                     <text
-                      x={previewSummary.lineLengthM - 60}
+                      x={Math.max(10, previewSummary.lineLengthM - 2)}
                       y={previewSummary.maxPseudoDepthM - 1}
+                      textAnchor="end"
                       fill="#f43f5e"
                       fontSize="3"
                       fontFamily="monospace"
@@ -1554,8 +1558,8 @@ export const SurveyConfigView: React.FC<SurveyConfigViewProps> = ({
                   </svg>
                 </div>
 
-                <div className="flex items-center justify-between text-[10px] text-slate-400 mt-2 font-mono">
-                  <div className="flex items-center gap-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] text-slate-400 mt-2 font-mono">
+                  <div className="flex flex-wrap items-center gap-3">
                     <span className="flex items-center gap-1">
                       <span className="w-2 h-2 rounded-full bg-[#38bdf8]" /> 1a ({form.spacing} m) Somero
                     </span>
